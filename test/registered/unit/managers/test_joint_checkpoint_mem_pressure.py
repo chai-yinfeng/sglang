@@ -30,7 +30,7 @@ import test_joint_checkpoint_truncate as T  # noqa: E402
 
 from sglang.srt.managers.io_struct import PinReqInput, UnpinReqInput  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
-from sglang.srt.managers.schedule_policy import AddReqResult  # noqa: E402
+from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder  # noqa: E402
 from sglang.srt.managers.scheduler import JcPin  # noqa: E402
 from sglang.srt.mem_cache.allocation import alloc_token_slots  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
@@ -345,6 +345,33 @@ class TestJointCheckpointMemPressureAdmission(_MemPressureFixture):
         self.assertEqual(adder.can_run_list, [req])
         self.assert_mem_degraded(s, ["a", "b"])
         self.assertEqual(set(s.pin_table), {"succ"})
+
+    def test_valve_admits_no_second_chunked_request(self):
+        """While one request is mid chunked prefill, a waiting request whose
+        prefill would itself be chunked stays in the queue, even once the valve
+        has made room for its first chunk: the scheduler tracks one chunked
+        request, and a second one crashed it under memory pressure."""
+        s, _ = self.locked_full()
+        s.chunked_req = T.make_req("mid-prefill", disjoint(5))
+        req = T.make_req("w", disjoint(4))
+        req.sampling_params.max_new_tokens = 4
+        req.init_next_round_input(self.cache)
+        adder = PrefillAdder(
+            page_size=1,
+            tree_cache=self.cache,
+            token_to_kv_pool_allocator=self.allocator,
+            running_batch=s.running_batch,
+            new_token_ratio=0.0,
+            rem_input_tokens=1 << 20,
+            rem_chunk_tokens=4,  # the 10-token prompt needs three chunks
+        )
+        res = s._jc_admit_under_memory_pressure(adder, req)
+        self.assertEqual(res, AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertEqual(set(s.pin_table), {"a", "b", "succ"})
+        self.assertEqual(s.jc_degraded_pins, {})
+        self.assert_full()
 
 
 if __name__ == "__main__":
