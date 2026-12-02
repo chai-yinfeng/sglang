@@ -4376,14 +4376,17 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
-        if jc_exclusive is not None and self.chunked_req is not None:
+        # The chunked request sits out an exclusive step (_jc_admit_first_exclusive)
+        # and a round whose pool cannot hold its next chunk (_jc_chunk_must_wait).
+        chunk_sits_out = jc_exclusive is not None or self._jc_chunk_must_wait(
+            adder, running_batch
+        )
+        if chunk_sits_out and self.chunked_req is not None:
             adder.memory_budget.total_offset += self._jc_chunked_req_remaining_tokens(
-                adder
+                adder, start=self.chunked_req.prefix_len
             )
 
-        # An exclusive step leaves the chunked request out for one round; see
-        # _jc_admit_first_exclusive.
-        if self.chunked_req is not None and jc_exclusive is None:
+        if self.chunked_req is not None and not chunk_sits_out:
             self.chunked_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
                 self.chunked_req,
@@ -4392,6 +4395,14 @@ class Scheduler(
                 self.page_size,
             )
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            if self.chunked_req is not None and self.enable_joint_checkpoint:
+                # Its admission budgeted only this chunk; the valve must not
+                # admit another request into the room its tail still needs.
+                adder.memory_budget.total_offset += (
+                    self._jc_chunked_req_remaining_tokens(
+                        adder, start=self.chunked_req.extend_end
+                    )
+                )
 
         if self.enable_lora:
             running_loras = {
@@ -4555,8 +4566,8 @@ class Scheduler(
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
 
-        # The chunked request is not in an exclusive batch.
-        batch_chunked_req = self.chunked_req if jc_exclusive is None else None
+        # The chunked request is not in a batch it sits out.
+        batch_chunked_req = None if chunk_sits_out else self.chunked_req
         if batch_chunked_req is not None:
             batch_chunked_req.inflight_middle_chunks += 1
 
@@ -6933,20 +6944,62 @@ class Scheduler(
         )
         return picked
 
-    def _jc_chunked_req_remaining_tokens(self, adder: PrefillAdder) -> int:
-        """KV tokens self.chunked_req still needs (its remaining input, the
-        allocation page and its decode headroom), charged in an exclusive
-        admit-first step it sits out. Its admission budgeted that input partly
-        against evictable KV, and a successor re-locks KV that was evictable;
-        a forced continuation chunk does not check the pool, so a successor
-        must not be admitted into the room the tail needs."""
+    def _jc_chunked_req_remaining_tokens(self, adder: PrefillAdder, *, start: int) -> int:
+        """KV tokens self.chunked_req still needs from input position ``start``
+        (that input, the allocation page and its decode headroom), charged in
+        a round it sits out (start: its prefix_len) and, past the chunk it
+        runs, in every other round (start: its extend_end). Its admission
+        budgeted only one chunk, partly against evictable KV that successors
+        re-lock and the valve hands to other requests; a forced continuation
+        chunk does not check the pool, so nothing may be admitted into the
+        room the tail needs."""
         req = self.chunked_req
-        remaining_input = len(req.full_untruncated_fill_ids) - req.prefix_len
+        remaining_input = len(req.full_untruncated_fill_ids) - start
         return (
             adder.ceil_paged_tokens(remaining_input)
             + adder.per_req_token_overhead
             + adder._get_running_request_total_token_offset(req)
         )
+
+    def _jc_chunk_must_wait(
+        self, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> bool:
+        """Joint checkpoint: whether self.chunked_req's next chunk sits this
+        round out, as in an exclusive admit-first step, because the pool cannot
+        hold it. Once the budget is spent a continuation chunk is no longer
+        sized to the pool (PrefillBudget.available_chunk_tokens forces the
+        whole chunk), so its allocation can fail with nothing left to degrade.
+        Running requests free KV as they finish or are retracted; with none
+        running the chunk goes ahead as before."""
+        req = self.chunked_req
+        if (
+            not self.enable_joint_checkpoint
+            or req is None
+            or running_batch.is_empty()
+        ):
+            return False
+        budget = adder.memory_budget
+        # Truncated as in available_chunk_tokens: a fraction of a token is no room.
+        if int(budget.remaining_total) > 0:
+            return False
+        remaining_input = len(req.full_untruncated_fill_ids) - req.prefix_len
+        need = min(remaining_input, adder.rem_chunk_tokens or remaining_input)
+
+        def fits() -> bool:
+            # remaining_total + total_offset: free plus evictable KV tokens.
+            return budget.remaining_total + budget.total_offset >= need + self.page_size
+
+        why = f"continuing chunked rid={req.rid}"
+        if fits() or (
+            self.pin_table
+            and self._jc_relieve_memory_pressure(fits, why, tentative=True)
+        ):
+            return False
+        logger.info(
+            f"joint-checkpoint: chunked rid={req.rid} waits a round, the pool "
+            f"cannot hold its next {need} tokens"
+        )
+        return True
 
     def _jc_exclusive_admits(self, req: Req, admitted: List[Req]) -> bool:
         """Whether ``req``, prefix-matched for admission, still fits the

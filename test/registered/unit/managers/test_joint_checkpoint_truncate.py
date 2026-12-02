@@ -1602,6 +1602,7 @@ class _AdmReq:
         # Prefix length the admission match finds (default: all that is held).
         self.matched = matched
         self.prefix_len = 0
+        self.extend_end = 0
         self.session = None
         self.kv = SimpleNamespace(holds_kv=False, holds_mamba=False)
         self.beam_group = None
@@ -1630,7 +1631,7 @@ class _Adder:
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = self.chunked_prefill_size
-        self.memory_budget = SimpleNamespace(total_offset=0)
+        self.memory_budget = SimpleNamespace(total_offset=0, remaining_total=1 << 20)
         self.per_req_token_overhead = 1
 
     def ceil_paged_tokens(self, tokens):
@@ -1641,6 +1642,7 @@ class _Adder:
 
     def add_chunked_req(self, req):
         self.can_run_list.append(req)
+        req.extend_end = req.prefix_len + self.chunked_prefill_size
         return req  # still chunked after this round
 
     def budget_state(self):
@@ -1649,6 +1651,33 @@ class _Adder:
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         self.can_run_list.append(req)
         return AddReqResult.CONTINUE
+
+
+class _SpentAdder(_Adder):
+    """An adder whose KV budget is spent: ``room`` tokens free or evictable,
+    ``left`` of them (a fraction of a token) not reserved."""
+
+    room = 0
+    left = 0.0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.memory_budget = SimpleNamespace(
+            total_offset=self.room - self.left, remaining_total=self.left
+        )
+
+
+class _RoomAdder(_Adder):
+    """Refuses a waiting request that does not fit ``room`` tokens less what
+    the budget has reserved."""
+
+    room = 0
+
+    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        need = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if need > self.room - self.memory_budget.total_offset:
+            return AddReqResult.NO_TOKEN
+        return super().add_one_req(req, has_chunked_req, truncation_align_size)
 
 
 class _BatchBuilt(Exception):
@@ -1751,6 +1780,45 @@ class TestJointCheckpointAdmitFirstExclusive(CustomTestCase):
                 return None
         finally:
             s.get_prefill_adder_class = lambda: real_adder
+
+    # ------------------------------------------------------------ full pool
+
+    def test_chunk_waits_a_round_when_the_pool_cannot_hold_it(self):
+        """With the KV budget spent and other requests running, the next chunk
+        of a chunked prefill is not scheduled into a pool too small for it (its
+        allocation crashed the scheduler); it runs once the room is there. A
+        fraction of a token left in the budget is not room."""
+        chunk = _AdmReq("chunk", n_input=24000)
+        s = self.make_scheduler([], chunked=chunk)
+        s.get_prefill_adder_class = lambda: _SpentAdder
+        running = ScheduleBatch(reqs=[_AdmReq("running")])
+        for left in (0.0, 0.88):
+            with patch.object(_SpentAdder, "left", left):
+                self.assertIsNone(self.admit(s, running_batch=running))
+        self.assertEqual(chunk.next_round_inits, 0)
+        self.assertIs(s.chunked_req, chunk)
+
+        with patch.object(_SpentAdder, "room", CHUNK + 1):
+            reqs, chunked_kw, _ = self.admit(s, running_batch=running)
+        self.assertEqual(reqs, [chunk])
+        self.assertIs(chunked_kw, chunk)
+
+    def test_tail_of_the_chunked_request_is_reserved(self):
+        """A waiting request is not admitted into the room the rest of a
+        chunked prefill still needs: taking it left the last chunk nothing to
+        allocate from."""
+        chunk = _AdmReq("chunk", n_input=3 * CHUNK)
+        cold = _AdmReq("cold", n_input=1000)
+        s = self.make_scheduler([cold], chunked=chunk)
+        s.get_prefill_adder_class = lambda: _RoomAdder
+        with patch.object(_RoomAdder, "room", 2 * CHUNK):
+            reqs, _, _ = self.admit(s)
+        self.assertEqual(reqs, [chunk])
+        self.assertEqual(s.waiting_queue, [cold])
+
+        with patch.object(_RoomAdder, "room", 2 * CHUNK + 1100):
+            reqs, _, _ = self.admit(s)
+        self.assertEqual(reqs, [chunk, cold])
 
     # ------------------------------------------------------------ exclusive batch
 
