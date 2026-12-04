@@ -546,6 +546,10 @@ class Scheduler(
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
+    # Joint checkpoint P3: how long a request that is not a truncate successor
+    # may be passed by successors before it keeps its place ahead of them
+    # (_jc_front_waiting_queue).
+    JC_FRONT_MAX_BYPASS_S: float = 5.0
     # Joint checkpoint P3: TTL of the hold a truncate keeps on its cut point
     # until the continuing request is admitted (a backstop; admission or an
     # abort of that request normally releases it within a step).
@@ -6872,12 +6876,38 @@ class Scheduler(
         """Joint checkpoint P3: after the policy sort, move the successors of
         truncated requests (jc_admit_first) to the head of the waiting queue,
         keeping their relative order. Their prefix is already held in the
-        radix tree, so they only need budget for the appended tokens."""
+        radix tree, so they only need budget for the appended tokens.
+
+        Aging: a request that is not a successor and has waited longer than
+        JC_FRONT_MAX_BYPASS_S keeps its policy-order place ahead of the
+        successors, unless a successor has a higher priority. Without it a
+        workload whose requests are almost all successors (a streaming
+        session truncates and continues on every update) starves the rest:
+        under memory pressure some successor is always waiting, admission
+        stops at the first refused request, and a new session's first prompt
+        never reaches the head of the queue."""
         if not any(req.jc_admit_first for req in self.waiting_queue):
             return
         first = [req for req in self.waiting_queue if req.jc_admit_first]
         rest = [req for req in self.waiting_queue if not req.jc_admit_first]
-        self.waiting_queue[:] = first + rest
+        now = time.perf_counter()
+        sign = (
+            self.policy.priority_sign
+            if getattr(self, "enable_priority_scheduling", False)
+            else 0
+        )
+        best_first = min((req.priority or 0) * sign for req in first)
+        overdue = [
+            req
+            for req in rest
+            if req.time_stats.wait_queue_entry_time > 0.0
+            and now - req.time_stats.wait_queue_entry_time > self.JC_FRONT_MAX_BYPASS_S
+            and (req.priority or 0) * sign <= best_first
+        ]
+        if overdue:
+            overdue_ids = {id(req) for req in overdue}
+            rest = [req for req in rest if id(req) not in overdue_ids]
+        self.waiting_queue[:] = overdue + first + rest
 
     def _jc_admit_first_exclusive(
         self, running_batch: ScheduleBatch

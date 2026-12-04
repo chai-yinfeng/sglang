@@ -41,6 +41,7 @@ real Req objects.
 """
 
 import itertools
+import time
 import unittest
 from array import array
 from collections import deque
@@ -192,7 +193,8 @@ class _TruncateFixture(CustomTestCase):
         )
         self.allocator = self.cache.token_to_kv_pool_allocator
         self.now = 1000.0
-        clock = SimpleNamespace(monotonic=lambda: self.now)
+        # perf_counter: the clock of wait_queue_entry_time (queue aging).
+        clock = SimpleNamespace(monotonic=lambda: self.now, perf_counter=time.perf_counter)
         patcher = patch.object(scheduler_module, "time", clock)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1609,6 +1611,9 @@ class _AdmReq:
         self.token_indices_to_pool = None
         self.inflight_middle_chunks = 0
         self.next_round_inits = 0
+        self.priority = None
+        # Entered the waiting queue just now (aging: _jc_front_waiting_queue).
+        self.time_stats = SimpleNamespace(wait_queue_entry_time=time.perf_counter())
 
     def init_next_round_input(self, tree_cache=None):
         self.next_round_inits += 1
@@ -1840,6 +1845,48 @@ class TestJointCheckpointAdmitFirstExclusive(CustomTestCase):
         self.assertEqual(reqs, cold)
         self.assertEqual(chunk_size, CHUNK)
         self.assertEqual(s._jc_admit_first_streak, 0)
+
+    # ------------------------------------------------------------ aging
+
+    def test_overdue_request_keeps_its_place_ahead_of_successors(self):
+        """A request that is not a successor and has been passed by successors
+        for longer than JC_FRONT_MAX_BYPASS_S stays ahead of them: no exclusive
+        step, normal admission starts with it. Before, a stream of successors
+        starved a new session's first prompt indefinitely."""
+        old, fresh = _AdmReq("old"), _AdmReq("fresh")
+        old.time_stats.wait_queue_entry_time -= Scheduler.JC_FRONT_MAX_BYPASS_S + 1
+        a, b = self.successor("a"), self.successor("b")
+        s = self.make_scheduler([old, a, fresh, b])
+        s._jc_front_waiting_queue()
+        self.assertEqual(s.waiting_queue, [old, a, b, fresh])
+        reqs, _, chunk_size = self.admit(s)
+        self.assertEqual(reqs[0], old)
+        self.assertEqual(chunk_size, CHUNK)
+        self.assertEqual(s._jc_admit_first_streak, 0)
+
+    def test_request_within_the_bypass_bound_is_still_passed(self):
+        cold = _AdmReq("c0")
+        cold.time_stats.wait_queue_entry_time -= Scheduler.JC_FRONT_MAX_BYPASS_S / 2
+        succ = self.successor("s1")
+        s = self.make_scheduler([cold, succ])
+        reqs, _, _ = self.admit(s)
+        self.assertEqual(reqs, [succ])
+        self.assertEqual(s.waiting_queue, [cold])
+
+    def test_overdue_request_does_not_pass_a_higher_priority_successor(self):
+        old = _AdmReq("old")
+        old.time_stats.wait_queue_entry_time -= Scheduler.JC_FRONT_MAX_BYPASS_S + 1
+        old.priority = 0
+        succ = self.successor("s1")
+        succ.priority = 10
+        s = self.make_scheduler([old, succ])
+        s.enable_priority_scheduling = True
+        s.policy.priority_sign = -1   # larger values first
+        s._jc_front_waiting_queue()
+        self.assertEqual(s.waiting_queue, [succ, old])
+        s.policy.priority_sign = 1    # smaller values first: old outranks succ
+        s._jc_front_waiting_queue()
+        self.assertEqual(s.waiting_queue, [old, succ])
 
     def test_several_successors_share_the_exclusive_batch(self):
         cold = _AdmReq("c0")
