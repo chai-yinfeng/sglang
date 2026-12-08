@@ -543,6 +543,10 @@ class Scheduler(
     # it (get_next_batch_to_run, is_fully_idle, abort_request) inert on a
     # Scheduler built without __init__.
     enable_joint_checkpoint: bool = False
+    # --priority-preempt-chunked-prefill; class-level defaults keep Schedulers
+    # built without __init__ on normal admission.
+    priority_preempt_chunked_prefill: bool = False
+    _priority_chunk_yield_blocked: bool = False
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -1621,6 +1625,14 @@ class Scheduler(
             self.enable_priority_scheduling
             and not get_schedule().disable_priority_preemption
         )
+        self.priority_preempt_chunked_prefill = (
+            self.enable_priority_scheduling
+            and get_schedule().priority_preempt_chunked_prefill
+        )
+        # A yield step admitted nothing: the chunk runs next step.
+        self._priority_chunk_yield_blocked = False
+        # rids too long to run ahead of the current chunked request.
+        self._priority_chunk_yield_refused: Set[str] = set()
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
 
@@ -4334,6 +4346,11 @@ class Scheduler(
         if self.enable_joint_checkpoint:
             self._jc_front_waiting_queue()
             jc_exclusive = self._jc_admit_first_exclusive(running_batch)
+        # Requests that outrank the chunked request, admitted without it this step.
+        priority_exclusive: Optional[List[Req]] = None
+        if jc_exclusive is None and self.priority_preempt_chunked_prefill:
+            priority_exclusive = self._priority_chunk_yield_reqs(running_batch)
+        exclusive = jc_exclusive if jc_exclusive is not None else priority_exclusive
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -4348,8 +4365,8 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
-        if jc_exclusive is not None:
-            # Whole successors only (each fits the small admit-first budget):
+        if exclusive is not None:
+            # Whole requests only (each fits the small exclusive-step budget):
             # without a chunk size none of them can become a second chunked_req.
             chunked_prefill_size = None
 
@@ -4380,11 +4397,14 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
         )
 
-        # The chunked request sits out an exclusive step (_jc_admit_first_exclusive)
-        # and a round whose pool cannot hold its next chunk (_jc_chunk_must_wait).
-        chunk_sits_out = jc_exclusive is not None or self._jc_chunk_must_wait(
+        # The chunked request sits out an exclusive step (_jc_admit_first_exclusive,
+        # _priority_chunk_yield_reqs) and a round whose pool cannot hold its next
+        # chunk (_jc_chunk_must_wait).
+        chunk_sits_out = exclusive is not None or self._jc_chunk_must_wait(
             adder, running_batch
         )
+        # The tail keeps its room in a round the chunk sits out: its admission
+        # counted the whole request, and decode cannot grow into an overcommitted pool.
         if chunk_sits_out and self.chunked_req is not None:
             adder.memory_budget.total_offset += self._jc_chunked_req_remaining_tokens(
                 adder, start=self.chunked_req.prefix_len
@@ -4426,7 +4446,7 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # Get requests from the waiting queue to a new prefill batch
-        for req in self.waiting_queue if jc_exclusive is None else jc_exclusive:
+        for req in self.waiting_queue if exclusive is None else exclusive:
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.budget_state() == AddReqResult.OTHER:
@@ -4496,6 +4516,10 @@ class Scheduler(
                 req, adder.can_run_list
             ):
                 res = AddReqResult.OTHER
+            elif priority_exclusive is not None and not self._priority_yield_admits(
+                req, adder.can_run_list
+            ):
+                res = AddReqResult.OTHER
             else:
                 res = adder.add_one_req(
                     req,
@@ -4543,6 +4567,7 @@ class Scheduler(
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
+            self._priority_chunk_yield_blocked = priority_exclusive is not None
             # Preemption already released these requests; requeue them even
             # though the request they made room for was not admitted.
             for req in adder.preempt_list:
@@ -6974,6 +6999,73 @@ class Scheduler(
         )
         return picked
 
+    def _priority_chunk_yield_reqs(
+        self, running_batch: ScheduleBatch
+    ) -> Optional[List[Req]]:
+        """--priority-preempt-chunked-prefill: the waiting requests that outrank
+        self.chunked_req by more than the preemption threshold, to admit as a
+        prefill batch of their own this step, or None for normal admission.
+        The chunk sits the step out as in _jc_admit_first_exclusive: its row,
+        lock and computed chunks are untouched and it resumes in the first
+        step with no such request waiting. The step admits only into the room
+        the chunk's tail does not need. A step that admitted nothing is
+        followed by a normal one, so the chunk cannot stall behind a request
+        the pool cannot hold."""
+        chunked = self.chunked_req
+        if chunked is None:
+            self._priority_chunk_yield_refused.clear()
+            self._priority_chunk_yield_blocked = False
+            return None
+        if self._priority_chunk_yield_blocked:
+            self._priority_chunk_yield_blocked = False
+            return None
+        if (
+            not self.waiting_queue
+            or self.dllm_config is not None
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or get_parallel().pp_size != 1
+            or running_batch.batch_is_full
+            or self.get_num_allocatable_reqs(
+                len(running_batch.reqs), running_batch=running_batch
+            )
+            <= 0
+        ):
+            return None
+        # priority_sign is -1 when higher values are scheduled first.
+        sign = -self.policy.priority_sign
+        picked = [
+            req
+            for req in self.waiting_queue
+            if (req.priority - chunked.priority) * sign
+            > self.priority_scheduling_preemption_threshold
+            and req.rid not in self._priority_chunk_yield_refused
+        ]
+        if not picked:
+            return None
+        logger.info(
+            f"priority: chunked rid={chunked.rid} (priority {chunked.priority}, "
+            f"{chunked.prefix_len} of {len(chunked.full_untruncated_fill_ids)} tokens) "
+            f"waits a step for {len(picked)} higher-priority request(s)"
+        )
+        return picked
+
+    def _priority_yield_admits(self, req: Req, admitted: List[Req]) -> bool:
+        """Whether ``req``, prefix-matched for admission, fits the step the
+        chunked request yields: the batch prefills at most one chunk's worth
+        of tokens, so the step is no longer than the chunk it displaces. A
+        prefix on the host tier is loaded back, not prefilled. A request that
+        alone needs more keeps its place under normal admission."""
+        limit = self.chunked_prefill_size or 0
+        # prefix_len is the device prefix until admission loads the host part.
+        extend = (
+            len(req.full_untruncated_fill_ids) - req.prefix_len - req.host_hit_length
+        )
+        if extend > limit:
+            self._priority_chunk_yield_refused.add(req.rid)
+            return False
+        taken = sum(r.extend_len for r in admitted)
+        return taken + extend <= limit
+
     def _jc_chunked_req_remaining_tokens(self, adder: PrefillAdder, *, start: int) -> int:
         """KV tokens self.chunked_req still needs from input position ``start``
         (that input, the allocation page and its decode headroom), charged in
@@ -7003,7 +7095,7 @@ class Scheduler(
         running the chunk goes ahead as before."""
         req = self.chunked_req
         if (
-            not self.enable_joint_checkpoint
+            not (self.enable_joint_checkpoint or self.priority_preempt_chunked_prefill)
             or req is None
             or running_batch.is_empty()
         ):

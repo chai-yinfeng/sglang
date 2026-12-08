@@ -51,6 +51,7 @@ POSITIONAL_FIELD_ORDER = (
     "abort_on_priority_when_disabled",
     "schedule_low_priority_values_first",
     "priority_scheduling_preemption_threshold",
+    "priority_preempt_chunked_prefill",
     "retraction_policy",
     "schedule_conservativeness",
     "page_size",

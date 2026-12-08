@@ -1605,6 +1605,8 @@ class _AdmReq:
         self.matched = matched
         self.prefix_len = 0
         self.extend_end = 0
+        # Prefix tokens on the host tier (loaded back at admission).
+        self.host_hit_length = 0
         self.session = None
         self.kv = SimpleNamespace(holds_kv=False, holds_mamba=False)
         self.beam_group = None
@@ -1621,6 +1623,10 @@ class _AdmReq:
             self.prefix_len = self.matched
         elif self.jc_truncate_pos is not None:
             self.prefix_len = min(self.jc_truncate_pos, len(self.origin_input_ids) - 1)
+
+    @property
+    def extend_len(self):
+        return self.extend_end - self.prefix_len
 
     def __repr__(self):
         return self.rid
@@ -1655,6 +1661,9 @@ class _Adder:
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
         self.can_run_list.append(req)
+        # As the real adder: the host part of the prefix is loaded back.
+        req.prefix_len += req.host_hit_length
+        req.extend_end = len(req.full_untruncated_fill_ids)
         return AddReqResult.CONTINUE
 
 
@@ -1679,6 +1688,7 @@ class _RoomAdder(_Adder):
     room = 0
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
+        # Prefill and load-back both take pool tokens.
         need = len(req.full_untruncated_fill_ids) - req.prefix_len
         if need > self.room - self.memory_budget.total_offset:
             return AddReqResult.NO_TOKEN
@@ -2070,6 +2080,156 @@ class TestJointCheckpointAdmitFirstExclusive(CustomTestCase):
         self.assertEqual(baseline, (["chunk", "c0", "s1", "c1"], "chunk", CHUNK, 1, []))
         self.assertEqual(run(enable=False, marked=True), baseline)
         self.assertEqual(run(enable=True, marked=False), baseline)
+
+
+class TestPriorityPreemptChunkedPrefill(CustomTestCase):
+    """--priority-preempt-chunked-prefill: a chunked prefill sits a step out
+    for waiting requests that outrank it by more than the preemption threshold."""
+
+    make_scheduler = TestJointCheckpointAdmitFirstExclusive.make_scheduler
+    admit = TestJointCheckpointAdmitFirstExclusive.admit
+
+    def setUp(self):
+        super().setUp()
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+        self.unlocked = []
+
+    def scheduler(self, waiting, chunked, threshold=10, enabled=True):
+        s = self.make_scheduler(waiting, chunked=chunked, enable=False)
+        s.priority_preempt_chunked_prefill = enabled
+        s._priority_chunk_yield_blocked = False
+        s._priority_chunk_yield_refused = set()
+        s.priority_scheduling_preemption_threshold = threshold
+        s.policy.priority_sign = -1  # higher values first
+        return s
+
+    def req(self, rid, priority, n_input=6000, cached=None):
+        r = _AdmReq(rid, n_input=n_input, matched=cached)
+        r.priority = priority
+        return r
+
+    def test_chunk_sits_out_for_a_request_that_outranks_it(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        urgent = self.req("urgent", 100, cached=5900)
+        low = self.req("low", 0, cached=5900)
+        s = self.scheduler([urgent, low], chunk)
+        reqs, chunked_kw, chunk_size = self.admit(s)
+        self.assertEqual(reqs, [urgent])
+        self.assertIsNone(chunked_kw)
+        self.assertIsNone(chunk_size)
+        self.assertIs(s.chunked_req, chunk)
+        self.assertEqual(chunk.next_round_inits, 0)
+        self.assertEqual(chunk.inflight_middle_chunks, 0)
+        # Nothing outranks it any more: the chunk continues, others follow.
+        reqs, chunked_kw, chunk_size = self.admit(s)
+        self.assertEqual(reqs, [chunk, low])
+        self.assertIs(chunked_kw, chunk)
+        self.assertEqual(chunk_size, CHUNK)
+
+    def test_priority_gap_within_the_threshold_keeps_normal_admission(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        near = self.req("near", 10, cached=5900)
+        s = self.scheduler([near], chunk, threshold=10)
+        reqs, chunked_kw, _ = self.admit(s)
+        self.assertEqual(reqs, [chunk, near])
+        self.assertIs(chunked_kw, chunk)
+
+    def test_off_by_default(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        urgent = self.req("urgent", 100, cached=5900)
+        s = self.scheduler([urgent], chunk, enabled=False)
+        reqs, chunked_kw, _ = self.admit(s)
+        self.assertEqual(reqs, [chunk, urgent])
+        self.assertIs(chunked_kw, chunk)
+
+    def test_request_longer_than_a_chunk_does_not_displace_it(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        cold = self.req("cold", 100, n_input=CHUNK + 4000, cached=0)
+        s = self.scheduler([cold], chunk)
+        self.assertIsNone(self.admit(s))  # the yield step admits nothing
+        for _ in range(3):  # and is not tried again for this request
+            reqs, chunked_kw, _ = self.admit(s)
+            self.assertEqual(reqs[0], chunk)
+            self.assertIs(chunked_kw, chunk)
+            s.waiting_queue = [cold]
+
+    def test_step_that_admits_nothing_is_followed_by_a_normal_one(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        urgent = self.req("urgent", 100, cached=5900)
+        s = self.scheduler([urgent], chunk)
+
+        class Full(_RoomAdder):
+            room = 0
+
+        s.get_prefill_adder_class = lambda: Full
+        self.assertIsNone(self.admit(s))
+        self.assertEqual(s.waiting_queue, [urgent])
+        reqs, chunked_kw, _ = self.admit(s)  # the chunk runs
+        self.assertEqual(reqs, [chunk])
+        self.assertIs(chunked_kw, chunk)
+        s.get_prefill_adder_class = lambda: _Adder
+        reqs, chunked_kw, _ = self.admit(s)  # room again: the chunk yields
+        self.assertEqual(reqs, [urgent])
+        self.assertIsNone(chunked_kw)
+
+    def test_prefix_on_the_host_tier_is_not_counted_as_prefill(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        # 100 of 6000 tokens to prefill: 400 on the device, 5500 on the host.
+        urgent = self.req("urgent", 100, cached=400)
+        urgent.host_hit_length = 5500
+        second = self.req("second", 100, cached=5000)  # 1000 to prefill
+        third = self.req("third", 100, n_input=CHUNK, cached=500)  # too much in all
+        s = self.scheduler([urgent, second, third], chunk)
+        reqs, chunked_kw, _ = self.admit(s)
+        self.assertEqual(reqs, [urgent, second])
+        self.assertIsNone(chunked_kw)
+        self.assertEqual(s._priority_chunk_yield_refused, set())
+
+    def test_yield_step_keeps_room_for_the_chunk_tail(self):
+        """A yield step that admits into the room of the chunk's tail
+        overcommits the pool: decode then finds no free token and requests
+        are retracted or aborted."""
+        chunk = self.req("chunk", 0, n_input=24000)
+        chunk.prefix_len = CHUNK
+        urgent = self.req("urgent", 100, cached=5900)
+        s = self.scheduler([urgent], chunk)
+
+        class Tight(_RoomAdder):
+            room = 6000
+
+        s.get_prefill_adder_class = lambda: Tight
+        self.assertIsNone(self.admit(s))
+        self.assertEqual(s.waiting_queue, [urgent])
+
+    def test_chunk_waits_for_room_without_joint_checkpoint(self):
+        """With the budget spent and requests running, the next chunk waits
+        instead of failing its forced allocation."""
+        chunk = self.req("chunk", 0, n_input=24000)
+        s = self.scheduler([], chunk)
+        s.get_prefill_adder_class = lambda: _SpentAdder
+        running = ScheduleBatch(reqs=[self.req("running", 100)])
+        self.assertIsNone(self.admit(s, running_batch=running))
+        self.assertEqual(chunk.next_round_inits, 0)
+        with patch.object(_SpentAdder, "room", CHUNK + 1):
+            reqs, chunked_kw, _ = self.admit(s, running_batch=running)
+        self.assertEqual(reqs, [chunk])
+        self.assertIs(chunked_kw, chunk)
+        # Off: the forced chunk goes ahead as upstream.
+        s = self.scheduler([], chunk, enabled=False)
+        s.get_prefill_adder_class = lambda: _SpentAdder
+        reqs, chunked_kw, _ = self.admit(s, running_batch=running)
+        self.assertEqual(reqs, [chunk])
+
+    def test_refusals_are_forgotten_with_the_chunked_request(self):
+        chunk = self.req("chunk", 0, n_input=24000)
+        s = self.scheduler([], chunk)
+        s._priority_chunk_yield_refused = {"cold"}
+        s._priority_chunk_yield_blocked = True
+        s.chunked_req = None
+        self.assertIsNone(s._priority_chunk_yield_reqs(ScheduleBatch(reqs=[])))
+        self.assertEqual(s._priority_chunk_yield_refused, set())
+        self.assertFalse(s._priority_chunk_yield_blocked)
 
 
 class TestJointCheckpointExclusiveStepChunkedBudget(_TruncateFixture):

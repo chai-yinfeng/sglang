@@ -123,6 +123,10 @@ class Schedule(msgspec.Struct):
         int,
         "Minimum difference in priorities for an incoming request to have to preempt running request(s).",
     ] = 10
+    priority_preempt_chunked_prefill: A[
+        bool,
+        "With --enable-priority-scheduling: a chunked prefill waits at a chunk boundary while waiting requests outrank it by more than --priority-scheduling-preemption-threshold. Its computed chunks are kept.",
+    ] = False
     retraction_policy: A[
         str,
         Arg(
