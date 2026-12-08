@@ -81,6 +81,15 @@ class DriveHostEvictionResult(BaseEvictionResult):
     pass
 
 
+class ReleaseExclusiveTailResult(BaseEvictionResult):
+    """Joint checkpoint release on a tree with a host tier: tokens of the
+    nodes deleted from the tree (whichever tier held them)."""
+
+    released_tokens: int = 0
+    # Set when the walk stopped at a node whose host backup is still in flight.
+    pending_backup_node_id: Optional[NodeId] = None
+
+
 class DecSwaLockOnlyResult(BaseEvictionResult):
     pass
 

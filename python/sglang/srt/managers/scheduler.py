@@ -8290,12 +8290,15 @@ class Scheduler(
             out.message = f"request {rid} has no recorded path; nothing released"
             return
         match = self.tree_cache.match_prefix(MatchPrefixParams(key=pin.key))
-        if match.device_prefix_len <= 0:
-            return
-        node = match.last_device_node
         release = getattr(self.tree_cache, "jc_release_exclusive_tail", None)
         if release is None:
-            out.message = "release needs the unified radix cache; nothing released"
+            if match.device_prefix_len > 0:
+                out.message = "release needs the unified radix cache; nothing released"
+            return
+        # With a host tier the tail may be host-only by now: start from the
+        # deepest node on either tier.
+        node = self.tree_cache.jc_release_anchor(match)
+        if node is None:
             return
         freed, why = release(node)
         out.released_tokens = freed

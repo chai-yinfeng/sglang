@@ -73,6 +73,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     DemoteResult,
     DriveHostEvictionResult,
     DropSubtreeNoHostResult,
+    ReleaseExclusiveTailResult,
     EvictDeviceLeafResult,
     EvictDeviceNextNodeResult,
     InsertStepResult,
@@ -1880,6 +1881,52 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             cache_actions=result.cache_actions,
         )
         result.is_dropped = True
+        return result
+
+    def release_exclusive_tail(self, node_id: NodeId) -> ReleaseExclusiveTailResult:
+        """Joint checkpoint release with a host tier: delete, on both tiers,
+        the tail of the root-to-node path that nothing else holds or continues.
+        Walking up, a node goes while it has no child left (a host-only child
+        counts), no lock on either tier and no backup or load-back in flight."""
+        result = ReleaseExclusiveTailResult()
+        node = self.node_by_id(node_id)
+        last_parent = None
+        while node is not self.root_node and len(node.children) == 0:
+            # Checked before the locks: a backup in flight holds one itself.
+            if node.write_through_pending_id is not None:
+                result.pending_backup_node_id = node.id
+                break
+            if node.load_back_pending_id is not None or any(
+                cd.lock_ref > 0 or cd.host_lock_ref > 0 for cd in node.component_data
+            ):
+                break
+            parent = node.parent
+            if node.key is not None:
+                result.released_tokens += len(node.key)
+            on_device = not node.evicted
+            if on_device and node.backuped:
+                # _release_all_component_layers records the device removal only.
+                self.kv_events.record_remove(node, medium=StorageMedium.CPU)
+            self._release_all_component_layers(
+                node,
+                StorageMedium.GPU if on_device else StorageMedium.CPU,
+                result.tracker,
+                result.device_frees,
+                result.host_frees,
+                cache_actions=result.cache_actions,
+            )
+            self._remove_leaf_from_parent(node)
+            last_parent = parent
+            node = parent
+        if last_parent is not None:
+            self._update_evictable_leaf_sets(last_parent)
+            self._iteratively_delete_tombstone_ancestors(
+                last_parent,
+                result.tracker,
+                result.device_frees,
+                result.host_frees,
+                cache_actions=result.cache_actions,
+            )
         return result
 
     def _release_all_component_layers(

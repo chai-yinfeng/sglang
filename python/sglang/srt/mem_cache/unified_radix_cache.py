@@ -4022,15 +4022,17 @@ class UnifiedRadixCache(BasePrefixCache):
         Lock state is probed, not tracked: a lock on ``node`` moves exactly
         the unlocked suffix of its path from evictable to protected (lock_ref
         only grows towards the root), and its delta is that suffix's length;
-        the probe lock is dropped right away. Only on FULL-only trees without
-        a host tier, so every node freed is a device leaf evict_device_leaf
-        accepts (it asserts otherwise)."""
+        the probe lock is dropped right away. Only on FULL-only trees. Without
+        a host tier every node freed is a device leaf evict_device_leaf
+        accepts (it asserts otherwise); with one (HiCache) the walk is the
+        tree core's (_jc_release_exclusive_tail_host), which frees the host
+        copies as well."""
         if self.disable:
             return 0, "radix cache disabled"
         if tuple(self.tree_components) != (ComponentType.FULL,):
             return 0, "release needs a FULL-attention-only radix tree"
         if self.cache_controller is not None:
-            return 0, "release is not supported with a host cache tier (HiCache)"
+            return self._jc_release_exclusive_tail_host(node)
         (path,) = self.tree_core.collect_path_info([node])
         path = [info for info in path if not self.tree_core.is_root(info.node_id)]
         if not path:
@@ -4056,6 +4058,42 @@ class UnifiedRadixCache(BasePrefixCache):
             assert backup is None, "a tree without a host tier handed back a backup"
             freed += info.path_end - info.path_start
         return freed, None
+
+    def _jc_release_exclusive_tail_host(
+        self, node: NodeId
+    ) -> Tuple[int, Optional[str]]:
+        """jc_release_exclusive_tail with a host tier: the freed nodes leave
+        both tiers, where eviction would only demote them to the host.
+        ``node`` may be host-only (jc_release_anchor)."""
+        if not isinstance(self.tree_core, UnifiedTreeCore):
+            return 0, "release with a host cache tier needs the Python TreeCore"
+        if self.host_memory_mode == "buffer_only":
+            return 0, "release is not supported with a buffer-only host tier"
+        result = self.tree_core.release_exclusive_tail(node)
+        freed = result.released_tokens
+        pending = result.pending_backup_node_id
+        self._apply_eviction_result(result)
+        if pending is not None:
+            # Usually the tail of a request that just finished: wait for the
+            # backup copies, then go on from where the walk stopped.
+            self.writing_check(write_back=True)
+            result = self.tree_core.release_exclusive_tail(pending)
+            freed += result.released_tokens
+            self._apply_eviction_result(result)
+        return freed, None
+
+    def jc_release_anchor(self, match: MatchResult) -> Optional[NodeId]:
+        """The node jc_release_exclusive_tail starts from: the deepest matched
+        node on the device, or on either tier with a host tier (the tail may
+        have been demoted). None when nothing of the path is left."""
+        if self.cache_controller is not None:
+            node = match.best_match_node
+            if node is None or self.tree_core.is_root(node):
+                return None
+            return node
+        if match.device_prefix_len <= 0:
+            return None
+        return match.last_device_node
 
     def mamba_state_nodes(self, node: NodeId) -> List[Tuple[NodeId, int]]:
         """(node, end) of the nodes on the root-to-``node`` path that hold a
