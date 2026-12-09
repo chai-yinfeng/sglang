@@ -17,6 +17,7 @@ from sglang.test.kits.unified_radix_cache.config import (
     requires,
 )
 from sglang.test.kits.unified_radix_cache.fixtures import (
+    build_fixture,
     match_prefix,
     node_children,
     node_device_value,
@@ -143,6 +144,62 @@ class JointCheckpointReleaseHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         self.assertEqual(self._host_free(cache), host_free)
         self.assertEqual(len(node_children(cache, cache.root_node_handle())), 0)
         cache.sanity_check()
+
+    @requires_full_only
+    def test_release_frees_a_finished_tail_under_either_write_policy(self):
+        """The tail of a request that just finished, as each write policy
+        leaves it: write_through has its copy in flight (threshold 1),
+        write_through_selective has none (a node's first hit, threshold 2);
+        the turns before it are backed up under both. Release frees the whole
+        session path past the shared prompt either way."""
+        for policy, threshold in (
+            ("write_through", 1),
+            ("write_through_selective", 2),
+        ):
+            with self.subTest(policy=policy):
+                cache, allocator, pool = build_fixture(
+                    self.cfg, tree_core_backend="python"
+                )
+                self._init_hicache(cache, write_policy=policy)
+                cache.write_through_threshold = threshold
+                prompt = self._make_seq(1, 2)
+                self._insert(cache, allocator, pool, prompt + self._make_seq(9000, 1))
+                path = list(prompt)
+                for turn in range(3):
+                    path += self._make_seq(1000 + 100 * turn, 2)
+                    self._insert(cache, allocator, pool, path)
+                tail = match_prefix(cache, path).last_device_node
+                self.assertEqual(
+                    cache.tree_core.is_backuped(tail), policy == "write_through"
+                )
+                anchor = cache.jc_release_anchor(match_prefix(cache, path))
+
+                freed, why = cache.jc_release_exclusive_tail(anchor)
+
+                self.assertEqual((freed, why), (len(path) - len(prompt), None))
+                self.assertEqual(
+                    match_prefix(cache, path).device_prefix_len, len(prompt)
+                )
+                cache.sanity_check()
+
+    @requires_full_only
+    def test_release_with_the_rust_tree_core_says_why_it_did_nothing(self):
+        """The host-tier walk exists in the Python TreeCore only. On the Rust
+        one (the default backend) release with HiCache frees nothing, and
+        says so instead of reporting a plain 0."""
+        cache, allocator, pool = build_fixture(self.cfg, tree_core_backend="rust")
+        self._init_hicache(cache)
+        seq = self._make_seq(1, 2)
+        self._insert(cache, allocator, pool, seq)
+        node = match_prefix(cache, seq).last_device_node
+        device_free = allocator.available_size()
+
+        freed, why = cache.jc_release_exclusive_tail(node)
+
+        self.assertEqual(freed, 0)
+        self.assertIn("needs the Python TreeCore", why)
+        self.assertEqual(allocator.available_size(), device_free)
+        self.assertEqual(match_prefix(cache, seq).device_prefix_len, len(seq))
 
     @requires_full_only
     def test_release_anchor_is_none_when_nothing_is_left(self):

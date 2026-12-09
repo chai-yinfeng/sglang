@@ -8401,6 +8401,7 @@ class Scheduler(
             f"joint-checkpoint: released rid={rid} freed={freed} "
             f"(path len {pin.pinned_len}) released_tokens_total="
             f"{self.jc_released_tokens_total}"
+            + ("" if why is None else f": nothing released: {why}")
         )
 
     def _jc_pinned_tokens_total(
