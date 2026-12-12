@@ -4,6 +4,7 @@ import logging
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.request_deadline import sort_by_priority_and_need
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -526,13 +527,9 @@ class SchedulePolicy:
     def _sort_by_priority_and_fcfs(
         waiting_queue: List[Req], priority_sign: int
     ) -> None:
-        """Sorts the waiting queue based on the request priority then received titmestamp."""
-        waiting_queue.sort(
-            key=lambda x: (
-                x.priority * priority_sign,
-                x.time_stats.wait_queue_entry_time,
-            )
-        )
+        """Sorts the waiting queue by priority, then by when each request is
+        needed: its arrival, or its deadline if it carries one."""
+        sort_by_priority_and_need(waiting_queue, priority_sign=priority_sign)
 
     @staticmethod
     def _sort_by_routing_key(

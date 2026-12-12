@@ -219,6 +219,11 @@ from sglang.srt.managers.io_struct import (
     sock_send,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+from sglang.srt.managers.request_deadline import (
+    arm_deadline,
+    holds_for_spare_capacity,
+    sweep_deadlines,
+)
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -550,6 +555,11 @@ class Scheduler(
     # --priority-decode-first; same reason.
     priority_decode_first: bool = False
     _priority_decode_first_steps: int = 0
+    # --deadline-spare-slots and request deadlines; same reason.
+    accept_request_deadlines: bool = False
+    deadline_spare_slots: int = 0
+    _has_request_deadlines: bool = False
+    _deadline_hold_rounds: int = 0
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -1637,6 +1647,18 @@ class Scheduler(
         )
         # Consecutive steps in which prefill was deferred, for the log line.
         self._priority_decode_first_steps = 0
+        # A request's deadline is an order inside its priority.
+        self.accept_request_deadlines = self.enable_priority_scheduling
+        self.deadline_spare_slots = (
+            get_schedule().deadline_spare_slots
+            if self.enable_priority_scheduling
+            else 0
+        )
+        # Set by the first request that carries a deadline; the per-step
+        # deadline work is skipped until then.
+        self._has_request_deadlines = False
+        # Consecutive prefill rounds that held a request with slack, for the log line.
+        self._deadline_hold_rounds = 0
         # A yield step admitted nothing: the chunk runs next step.
         self._priority_chunk_yield_blocked = False
         # rids too long to run ahead of the current chunked request.
@@ -3238,6 +3260,9 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
             )
             req.tokenizer = self.tokenizer
+            if self.accept_request_deadlines and recv_req.deadline is not None:
+                arm_deadline(req, recv_req.deadline, now=time.perf_counter())
+                self._has_request_deadlines = True
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4111,6 +4136,7 @@ class Scheduler(
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
         self._process_hicache_events()
+        self._apply_request_deadlines()
 
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
@@ -4455,6 +4481,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        deadline_held = False
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue if exclusive is None else exclusive:
             # A spent pass budget admits no one, even before the first
@@ -4462,6 +4489,9 @@ class Scheduler(
             if adder.budget_state() == AddReqResult.OTHER:
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+                continue
+            if self._deadline_holds(req, running_batch, adder.can_run_list):
+                deadline_held = True
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -4573,6 +4603,7 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+        self._log_deadline_holds(deadline_held)
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5968,6 +5999,21 @@ class Scheduler(
             inflight_batches.extend(batch for batch, _ in self.result_queue)
         return inflight_batches
 
+    def _abort_dequeued_req(
+        self, req: Req, *, finished_reason: Optional[FinishReasonDict]
+    ) -> None:
+        """Ends a request that was taken out of the waiting queue before it
+        started, and tells the tokenizer."""
+        if self.enable_joint_checkpoint and req.jc_truncate_pos is not None:
+            self._jc_release_truncate_hold(req, "aborted while waiting")
+        self._release_aborted_request(req)
+        self.beam_coordinator.retire_group(req)
+        # Without the initiator's reason the tokenizer falls back to a
+        # generic abort message.
+        self.send_abort_output(
+            _make_abort_req(req, finished_reason=finished_reason), req
+        )
+
     def abort_request(self, recv_req: AbortReq):
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
@@ -5990,15 +6036,7 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
-            if self.enable_joint_checkpoint and req.jc_truncate_pos is not None:
-                self._jc_release_truncate_hold(req, "aborted while waiting")
-            self._release_aborted_request(req)
-            self.beam_coordinator.retire_group(req)
-            # Without the initiator's reason the tokenizer falls back to a
-            # generic abort message.
-            self.send_abort_output(
-                _make_abort_req(req, finished_reason=recv_req.finished_reason), req
-            )
+            self._abort_dequeued_req(req, finished_reason=recv_req.finished_reason)
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:
                 if get_disagg().disaggregation_decode_host_receive_threshold < 1:
@@ -7058,6 +7096,58 @@ class Scheduler(
             f"waits a step for {len(picked)} higher-priority request(s)"
         )
         return picked
+
+    def _apply_request_deadlines(self) -> None:
+        """Request deadlines that passed since the last step: a request that
+        asked to expire and has not started is aborted, one with a deadline
+        priority takes it (request_deadline.py)."""
+        if not self._has_request_deadlines:
+            return
+        started = self.collect_inflight_reqs()
+        if self.chunked_req is not None:
+            started.add(self.chunked_req)
+        sweep = sweep_deadlines(
+            waiting=self.waiting_queue, started=started, now=time.perf_counter()
+        )
+        for req in sweep.promoted:
+            logger.info(
+                f"deadline: {req.rid} is due, priority {req.priority} -> {req.deadline_priority}"
+            )
+            req.priority, req.deadline_priority = req.deadline_priority, None
+        if not sweep.expired:
+            return
+        expired = set(sweep.expired)
+        self.waiting_queue = [req for req in self.waiting_queue if req not in expired]
+        reason = FINISH_ABORT("Deadline passed before the request started.").to_json()
+        for req in sweep.expired:
+            logger.info(f"deadline: {req.rid} expired in the waiting queue")
+            self._abort_dequeued_req(req, finished_reason=reason)
+
+    def _deadline_holds(
+        self, req: Req, running_batch: ScheduleBatch, can_run_list: List[Req]
+    ) -> bool:
+        """--deadline-spare-slots: whether req has slack and no spare slot is left."""
+        if not self._has_request_deadlines or self.deadline_spare_slots == 0:
+            return False
+        running = set(running_batch.reqs) | set(can_run_list)
+        if self.chunked_req is not None:
+            running.add(self.chunked_req)
+        return holds_for_spare_capacity(
+            req,
+            num_running=len(running),
+            spare_slots=self.deadline_spare_slots,
+            now=time.perf_counter(),
+        )
+
+    def _log_deadline_holds(self, held: bool) -> None:
+        if held:
+            self._deadline_hold_rounds += 1
+        elif self._deadline_hold_rounds:
+            logger.info(
+                f"deadline: requests with slack waited {self._deadline_hold_rounds} "
+                "prefill round(s) for spare capacity"
+            )
+            self._deadline_hold_rounds = 0
 
     def _priority_defers_prefill(self, running_batch: ScheduleBatch) -> bool:
         """--priority-decode-first: whether a running request outranks everything

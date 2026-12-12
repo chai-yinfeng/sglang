@@ -90,6 +90,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
+    DeadlineParams,
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
@@ -1639,6 +1640,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     PinOnFinishParams(**obj.jc_pin_on_finish)
                     if obj.jc_pin_on_finish is not None
                     else None
+                ),
+                deadline=(
+                    DeadlineParams(**obj.deadline) if obj.deadline is not None else None
                 ),
             )
         elif isinstance(obj, EmbeddingReqInput):

@@ -1193,6 +1193,11 @@ class Req(ReqDllmMixin):
         self.eos_token_ids = eos_token_ids
         self.vocab_size = vocab_size
         self.priority = priority
+        # GenerateReqInput.deadline: when the result is first needed, on the
+        # time.perf_counter clock; None for a request needed since it arrived.
+        self.deadline_at: Optional[float] = None
+        self.deadline_priority: Optional[int] = None
+        self.deadline_expire: bool = False
 
         # Joint checkpoint (--enable-joint-checkpoint) P5 pause / resume.
         # Output tokens the consumer has read (/watermark), the reason the

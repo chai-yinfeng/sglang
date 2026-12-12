@@ -187,6 +187,19 @@ class PinOnFinishParams(msgspec.Struct, kw_only=True, array_like=True):
     ttl_s: Optional[float] = None
 
 
+class DeadlineParams(msgspec.Struct, kw_only=True, array_like=True):
+    """A request whose result is not needed before ``in_s`` seconds from its
+    arrival (--enable-priority-scheduling; ignored without it). Until then it
+    is ordered after the requests of its priority that are needed now,
+    earliest deadline first, and --deadline-spare-slots admits it only on
+    spare capacity. At the deadline it takes ``priority`` if given; with
+    ``expire`` it is aborted instead if it has not started by then."""
+
+    in_s: float
+    priority: Optional[int] = None
+    expire: bool = False
+
+
 # Type definitions for multimodal input data
 # Individual data item types for each modality
 ImageDataInputItem = Union[str, bytes, Dict[str, Any], ImageData, Image]
@@ -420,6 +433,10 @@ class GenerateReqInput:
     # {"ttl_s": <seconds>}. See io_struct.PinOnFinishParams.
     jc_pin_on_finish: Optional[Dict[str, Any]] = None
 
+    # {"in_s": <seconds>, "priority": <int>, "expire": <bool>}, single requests
+    # only. See io_struct.DeadlineParams.
+    deadline: Optional[Dict[str, Any]] = None
+
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
         if isinstance(self.rid, list):
@@ -478,6 +495,8 @@ class GenerateReqInput:
             self._validate_truncate()
         if self.jc_pin_on_finish is not None:
             self._validate_jc_pin_on_finish()
+        if self.deadline is not None:
+            self._validate_deadline()
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -529,6 +548,30 @@ class GenerateReqInput:
             )
         ):
             raise ValueError('jc_pin_on_finish must be {} or {"ttl_s": <number>}.')
+
+    def _validate_deadline(self):
+        if not self.is_single:
+            raise ValueError("deadline is not supported for batch requests.")
+        d = self.deadline
+        if (
+            not isinstance(d, dict)
+            or not {"in_s"} <= set(d) <= {"in_s", "priority", "expire"}
+            or not isinstance(d["in_s"], (int, float))
+            or isinstance(d["in_s"], bool)
+            or d["in_s"] < 0
+            or not (
+                d.get("priority") is None
+                or (
+                    isinstance(d["priority"], int)
+                    and not isinstance(d["priority"], bool)
+                )
+            )
+            or not isinstance(d.get("expire", False), bool)
+        ):
+            raise ValueError(
+                'deadline must be {"in_s": <non-negative number>, '
+                '"priority": <int, optional>, "expire": <bool, optional>}.'
+            )
 
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
@@ -1272,6 +1315,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Joint checkpoint pin-on-finish (GenerateReqInput.jc_pin_on_finish). A
     # defaulted tail field: the Rust server rejects it and never emits this slot.
     jc_pin_on_finish: Optional[PinOnFinishParams] = None
+    # GenerateReqInput.deadline. A defaulted tail field, as the two above.
+    deadline: Optional[DeadlineParams] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

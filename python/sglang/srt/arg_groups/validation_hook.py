@@ -321,6 +321,10 @@ def check_server_args(server_args: Any):
             logger.warning(
                 "--priority-decode-first has no effect without --enable-priority-scheduling"
             )
+        if cfg.deadline_spare_slots:
+            logger.warning(
+                "--deadline-spare-slots has no effect without --enable-priority-scheduling"
+            )
         if cfg.default_priority_value is not None:
             logger.warning(
                 "--default-priority-value has no effect without --enable-priority-scheduling"

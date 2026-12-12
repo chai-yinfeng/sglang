@@ -131,6 +131,10 @@ class Schedule(msgspec.Struct):
         bool,
         "With --enable-priority-scheduling: no prefill batch starts while a running request outranks everything waiting for prefill (the waiting queue and a chunked prefill in progress) by more than --priority-scheduling-preemption-threshold; the step decodes instead. Lower-priority prefill waits as long as such a request is running.",
     ] = False
+    deadline_spare_slots: A[
+        int,
+        "With --enable-priority-scheduling: a request whose deadline (the request field `deadline`) is still ahead is admitted for prefill only while fewer than this many requests are running. 0 admits it like any other request.",
+    ] = 0
     retraction_policy: A[
         str,
         Arg(

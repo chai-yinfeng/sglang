@@ -2,8 +2,15 @@ import unittest
 from array import array
 from unittest.mock import patch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.io_struct import DeadlineParams
+from sglang.srt.managers.request_deadline import (
+    arm_deadline,
+    holds_for_spare_capacity,
+    sweep_deadlines,
+)
+from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -225,6 +232,98 @@ class TestShortestPrefillFirst(CustomTestCase):
                 256,
             )
         )
+
+
+class TestRequestDeadline(CustomTestCase):
+    """GenerateReqInput.deadline under priority scheduling (request_deadline.py)."""
+
+    def req(self, rid, priority, arrived, in_s=None, raise_to=None, expire=False):
+        r = _make_req(rid, "a", [1], priority=priority)
+        r.time_stats.wait_queue_entry_time = arrived
+        if in_s is not None:
+            deadline = DeadlineParams(in_s=in_s, priority=raise_to, expire=expire)
+            arm_deadline(r, deadline, now=arrived)
+        return r
+
+    def test_a_deadline_orders_inside_a_priority_and_never_across(self):
+        late = self.req("late", 0, arrived=1.0, in_s=20.0)
+        early = self.req("early", 0, arrived=2.0, in_s=10.0)
+        plain = self.req("plain", 0, arrived=5.0)
+        # Due at 4.0: needed before `plain`, which arrived at 5.0.
+        overdue = self.req("overdue", 0, arrived=3.0, in_s=1.0)
+        high_slack = self.req("high-slack", 100, arrived=6.0, in_s=1000.0)
+        high = self.req("high", 100, arrived=7.0)
+        queue = [late, early, plain, overdue, high_slack, high]
+        SchedulePolicy._sort_by_priority_and_fcfs(queue, -1)
+        self.assertEqual(
+            [r.rid for r in queue],
+            ["high", "high-slack", "overdue", "plain", "early", "late"],
+        )
+
+    def test_sweep_expires_only_what_has_not_started(self):
+        waiting_expire = self.req("w-expire", 0, arrived=0.0, in_s=1.0, expire=True)
+        waiting_raise = self.req("w-raise", 0, arrived=0.0, in_s=1.0, raise_to=100)
+        waiting_ahead = self.req("w-ahead", 0, arrived=0.0, in_s=9.0, expire=True)
+        waiting_plain = self.req("w-plain", 0, arrived=0.0, in_s=1.0)
+        started_expire = self.req("s-expire", 0, arrived=0.0, in_s=1.0, expire=True)
+        started_raise = self.req("s-raise", 0, arrived=0.0, in_s=1.0, raise_to=100)
+        sweep = sweep_deadlines(
+            waiting=[waiting_expire, waiting_raise, waiting_ahead, waiting_plain],
+            started=[started_expire, started_raise],
+            now=2.0,
+        )
+        self.assertEqual([r.rid for r in sweep.expired], ["w-expire"])
+        self.assertEqual([r.rid for r in sweep.promoted], ["w-raise", "s-raise"])
+
+    def test_spare_slots_hold_only_a_request_with_slack(self):
+        slack = self.req("slack", 0, arrived=0.0, in_s=5.0)
+        plain = self.req("plain", 0, arrived=0.0)
+        held = lambda r, running, slots, now=1.0: holds_for_spare_capacity(
+            r, num_running=running, spare_slots=slots, now=now
+        )
+        self.assertTrue(held(slack, running=2, slots=2))
+        self.assertFalse(held(slack, running=1, slots=2))
+        self.assertFalse(held(plain, running=9, slots=2))
+        # At its deadline it is an ordinary request; 0 slots turns the rule off.
+        self.assertFalse(held(slack, running=9, slots=2, now=5.0))
+        self.assertFalse(held(slack, running=9, slots=0))
+
+    def test_scheduler_drops_an_expired_request_once_and_raises_once(self):
+        """An expired request leaves the waiting queue with one abort; a later
+        step must find nothing left to do for either request."""
+        s = Scheduler.__new__(Scheduler)
+        expire = self.req("expire", 0, arrived=0.0, in_s=0.0, expire=True)
+        raised = self.req("raise", 0, arrived=0.0, in_s=0.0, raise_to=100)
+        s.waiting_queue = [expire, raised]
+        s.chunked_req = None
+        s._has_request_deadlines = True
+        s.collect_inflight_reqs = lambda: set()
+        aborted = []
+        s._abort_dequeued_req = lambda req, finished_reason: aborted.append(
+            (req.rid, finished_reason["type"])
+        )
+        s._apply_request_deadlines()
+        s._apply_request_deadlines()
+        self.assertEqual(aborted, [("expire", "abort")])
+        self.assertEqual(s.waiting_queue, [raised])
+        self.assertEqual((raised.priority, raised.deadline_priority), (100, None))
+
+    def test_scheduler_counts_every_started_request_against_the_slots(self):
+        s = Scheduler.__new__(Scheduler)
+        s._has_request_deadlines, s.deadline_spare_slots = True, 2
+        slack = self.req("slack", 0, arrived=0.0, in_s=1e9)
+        slack.deadline_at = float("inf")
+        chunked, decoding, admitted = (self.req(n, 0, arrived=0.0) for n in "cda")
+        s.chunked_req = None
+        self.assertFalse(s._deadline_holds(slack, ScheduleBatch(reqs=[decoding]), []))
+        # One decoding plus one admitted in this round, or plus the chunked prefill.
+        self.assertTrue(
+            s._deadline_holds(slack, ScheduleBatch(reqs=[decoding]), [admitted])
+        )
+        s.chunked_req = chunked
+        self.assertTrue(s._deadline_holds(slack, ScheduleBatch(reqs=[decoding]), []))
+        # The chunked request listed twice is one request.
+        self.assertFalse(s._deadline_holds(slack, ScheduleBatch(reqs=[]), [chunked]))
 
 
 if __name__ == "__main__":

@@ -53,6 +53,7 @@ POSITIONAL_FIELD_ORDER = (
     "priority_scheduling_preemption_threshold",
     "priority_preempt_chunked_prefill",
     "priority_decode_first",
+    "deadline_spare_slots",
     "retraction_policy",
     "schedule_conservativeness",
     "page_size",
