@@ -2232,6 +2232,58 @@ class TestPriorityPreemptChunkedPrefill(CustomTestCase):
         self.assertFalse(s._priority_chunk_yield_blocked)
 
 
+class TestPriorityDecodeFirst(CustomTestCase):
+    """--priority-decode-first: prefill is deferred exactly while a running
+    request outranks everything waiting for prefill by more than the threshold."""
+
+    def scheduler(self, waiting, chunked=None, threshold=10, enabled=True):
+        s = Scheduler.__new__(Scheduler)
+        s.priority_decode_first = enabled
+        s.priority_scheduling_preemption_threshold = threshold
+        s.policy = SimpleNamespace(priority_sign=-1)  # higher values first
+        s.waiting_queue = list(waiting)
+        s.chunked_req = chunked
+        return s
+
+    def req(self, priority):
+        return SimpleNamespace(priority=priority)
+
+    def test_decode_of_a_higher_class_goes_before_lower_prefill(self):
+        low, chunk = self.req(0), self.req(0)
+        running = ScheduleBatch(reqs=[self.req(100), self.req(0)])
+        s = self.scheduler([low], chunk)
+        self.assertTrue(s._priority_defers_prefill(running))
+        # A waiting request of the same class is not held behind the decode.
+        s.waiting_queue = [low, self.req(100)]
+        self.assertFalse(s._priority_defers_prefill(running))
+        # Nothing waits for prefill: nothing to defer.
+        s.waiting_queue, s.chunked_req = [], None
+        self.assertFalse(s._priority_defers_prefill(running))
+
+    def test_only_decoding_requests_count_as_running(self):
+        # The chunked request sits in no decode batch even if still listed;
+        # equal classes and a gap within the threshold keep upstream order.
+        chunk = self.req(100)
+        s = self.scheduler([self.req(0)], chunk)
+        self.assertFalse(s._priority_defers_prefill(ScheduleBatch(reqs=[chunk])))
+        s = self.scheduler([self.req(0)])
+        self.assertFalse(s._priority_defers_prefill(ScheduleBatch(reqs=[self.req(0)])))
+        self.assertFalse(s._priority_defers_prefill(ScheduleBatch(reqs=[self.req(10)])))
+        self.assertFalse(s._priority_defers_prefill(ScheduleBatch(reqs=[])))
+        off = self.scheduler([self.req(0)], enabled=False)
+        self.assertFalse(
+            off._priority_defers_prefill(ScheduleBatch(reqs=[self.req(100)]))
+        )
+
+    def test_lower_values_first_reverses_the_comparison(self):
+        s = self.scheduler([self.req(100)])
+        s.policy.priority_sign = 1
+        self.assertTrue(s._priority_defers_prefill(ScheduleBatch(reqs=[self.req(0)])))
+        self.assertFalse(
+            s._priority_defers_prefill(ScheduleBatch(reqs=[self.req(200)]))
+        )
+
+
 class TestJointCheckpointExclusiveStepChunkedBudget(_TruncateFixture):
     """The exclusive admit-first step with the real PrefillAdder over a real
     pool while a chunked prefill is in flight. The chunked request's tail was

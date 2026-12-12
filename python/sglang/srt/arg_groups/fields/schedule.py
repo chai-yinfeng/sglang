@@ -127,6 +127,10 @@ class Schedule(msgspec.Struct):
         bool,
         "With --enable-priority-scheduling: a chunked prefill waits at a chunk boundary while waiting requests outrank it by more than --priority-scheduling-preemption-threshold. Its computed chunks are kept.",
     ] = False
+    priority_decode_first: A[
+        bool,
+        "With --enable-priority-scheduling: no prefill batch starts while a running request outranks everything waiting for prefill (the waiting queue and a chunked prefill in progress) by more than --priority-scheduling-preemption-threshold; the step decodes instead. Lower-priority prefill waits as long as such a request is running.",
+    ] = False
     retraction_policy: A[
         str,
         Arg(

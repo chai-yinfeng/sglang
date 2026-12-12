@@ -317,6 +317,10 @@ def check_server_args(server_args: Any):
             logger.warning(
                 "--priority-preempt-chunked-prefill has no effect without --enable-priority-scheduling"
             )
+        if cfg.priority_decode_first:
+            logger.warning(
+                "--priority-decode-first has no effect without --enable-priority-scheduling"
+            )
         if cfg.default_priority_value is not None:
             logger.warning(
                 "--default-priority-value has no effect without --enable-priority-scheduling"

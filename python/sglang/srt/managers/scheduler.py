@@ -547,6 +547,9 @@ class Scheduler(
     # built without __init__ on normal admission.
     priority_preempt_chunked_prefill: bool = False
     _priority_chunk_yield_blocked: bool = False
+    # --priority-decode-first; same reason.
+    priority_decode_first: bool = False
+    _priority_decode_first_steps: int = 0
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -1629,6 +1632,11 @@ class Scheduler(
             self.enable_priority_scheduling
             and get_schedule().priority_preempt_chunked_prefill
         )
+        self.priority_decode_first = (
+            self.enable_priority_scheduling and get_schedule().priority_decode_first
+        )
+        # Consecutive steps in which prefill was deferred, for the log line.
+        self._priority_decode_first_steps = 0
         # A yield step admitted nothing: the chunk runs next step.
         self._priority_chunk_yield_blocked = False
         # rids too long to run ahead of the current chunked request.
@@ -4179,7 +4187,9 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
-        elif self._should_defer_prefill(running_batch):
+        elif self._should_defer_prefill(running_batch) or self._priority_defers_prefill(
+            running_batch
+        ):
             new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
@@ -7048,6 +7058,35 @@ class Scheduler(
             f"waits a step for {len(picked)} higher-priority request(s)"
         )
         return picked
+
+    def _priority_defers_prefill(self, running_batch: ScheduleBatch) -> bool:
+        """--priority-decode-first: whether a running request outranks everything
+        waiting for prefill by more than the preemption threshold, so this step
+        decodes instead of starting a prefill batch."""
+        if not self.priority_decode_first:
+            return False
+        defer = False
+        pending = [req.priority for req in self.waiting_queue]
+        if self.chunked_req is not None:
+            pending.append(self.chunked_req.priority)
+        # The chunked request is not decoding: it does not count as running.
+        running = [
+            req.priority for req in running_batch.reqs if req is not self.chunked_req
+        ]
+        if pending and running and not running_batch.is_prefill_only:
+            # priority_sign is -1 when higher values are scheduled first.
+            sign = -self.policy.priority_sign
+            gap = max(p * sign for p in running) - max(p * sign for p in pending)
+            defer = gap > self.priority_scheduling_preemption_threshold
+        if defer:
+            self._priority_decode_first_steps += 1
+        elif self._priority_decode_first_steps:
+            logger.info(
+                f"priority: prefill waited {self._priority_decode_first_steps} "
+                f"decode step(s) for a higher-priority running request"
+            )
+            self._priority_decode_first_steps = 0
+        return defer
 
     def _priority_yield_admits(self, req: Req, admitted: List[Req]) -> bool:
         """Whether ``req``, prefix-matched for admission, fits the step the
