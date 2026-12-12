@@ -5,6 +5,11 @@ has slack: it is ordered after the requests of its priority that are needed now,
 earliest deadline first, and --deadline-spare-slots admits it for prefill only
 on spare capacity. At the deadline it becomes an ordinary request, optionally
 with a new priority, or is dropped if it asked for that and has not started.
+
+Capacity is spare once fewer than the given number of requests have been running
+for --deadline-spare-settle-ms: a client that sends the steps of one task one
+after another leaves each slot empty for a few milliseconds between two steps,
+and a prefill admitted into that gap delays the step that follows.
 """
 
 from __future__ import annotations
@@ -80,9 +85,24 @@ def sweep_deadlines(
     return DeadlineSweep(expired=expired, promoted=promoted)
 
 
+def slots_taken_at(
+    taken_at: float, *, num_running: int, spare_slots: int, now: float
+) -> float:
+    """The last time all spare slots were seen taken, updated with this reading."""
+    return now if num_running >= spare_slots else taken_at
+
+
 def holds_for_spare_capacity(
-    req: "Req", *, num_running: int, spare_slots: int, now: float
+    req: "Req",
+    *,
+    num_running: int,
+    spare_slots: int,
+    now: float,
+    taken_at: float = float("-inf"),
+    settle_s: float = 0.0,
 ) -> bool:
-    """--deadline-spare-slots: a request with slack starts only while fewer than
-    spare_slots requests are running (0 turns the rule off)."""
-    return spare_slots > 0 and has_slack(req, now=now) and num_running >= spare_slots
+    """--deadline-spare-slots: a request with slack starts only once fewer than
+    spare_slots requests have been running for settle_s (0 slots: rule off)."""
+    if spare_slots <= 0 or not has_slack(req, now=now):
+        return False
+    return num_running >= spare_slots or now - taken_at < settle_s

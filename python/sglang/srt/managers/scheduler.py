@@ -222,6 +222,7 @@ from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
     holds_for_spare_capacity,
+    slots_taken_at,
     sweep_deadlines,
 )
 from sglang.srt.managers.min_free_slots_delayer import (
@@ -558,6 +559,8 @@ class Scheduler(
     # --deadline-spare-slots and request deadlines; same reason.
     accept_request_deadlines: bool = False
     deadline_spare_slots: int = 0
+    deadline_spare_settle_s: float = 0.0
+    _deadline_slots_taken_at: float = float("-inf")
     _has_request_deadlines: bool = False
     _deadline_hold_rounds: int = 0
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
@@ -1654,6 +1657,9 @@ class Scheduler(
             if self.enable_priority_scheduling
             else 0
         )
+        self.deadline_spare_settle_s = get_schedule().deadline_spare_settle_ms / 1000
+        # perf_counter time at which all spare slots were last seen taken.
+        self._deadline_slots_taken_at = float("-inf")
         # Set by the first request that carries a deadline; the per-step
         # deadline work is skipped until then.
         self._has_request_deadlines = False
@@ -7106,9 +7112,9 @@ class Scheduler(
         started = self.collect_inflight_reqs()
         if self.chunked_req is not None:
             started.add(self.chunked_req)
-        sweep = sweep_deadlines(
-            waiting=self.waiting_queue, started=started, now=time.perf_counter()
-        )
+        now = time.perf_counter()
+        self._note_deadline_slots(num_running=len(started), now=now)
+        sweep = sweep_deadlines(waiting=self.waiting_queue, started=started, now=now)
         for req in sweep.promoted:
             logger.info(
                 f"deadline: {req.rid} is due, priority {req.priority} -> {req.deadline_priority}"
@@ -7132,11 +7138,23 @@ class Scheduler(
         running = set(running_batch.reqs) | set(can_run_list)
         if self.chunked_req is not None:
             running.add(self.chunked_req)
+        now = time.perf_counter()
+        self._note_deadline_slots(num_running=len(running), now=now)
         return holds_for_spare_capacity(
             req,
             num_running=len(running),
             spare_slots=self.deadline_spare_slots,
-            now=time.perf_counter(),
+            now=now,
+            taken_at=self._deadline_slots_taken_at,
+            settle_s=self.deadline_spare_settle_s,
+        )
+
+    def _note_deadline_slots(self, *, num_running: int, now: float) -> None:
+        self._deadline_slots_taken_at = slots_taken_at(
+            self._deadline_slots_taken_at,
+            num_running=num_running,
+            spare_slots=self.deadline_spare_slots,
+            now=now,
         )
 
     def _log_deadline_holds(self, held: bool) -> None:

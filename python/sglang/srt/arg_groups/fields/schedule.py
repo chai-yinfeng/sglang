@@ -135,6 +135,10 @@ class Schedule(msgspec.Struct):
         int,
         "With --enable-priority-scheduling: a request whose deadline (the request field `deadline`) is still ahead is admitted for prefill only while fewer than this many requests are running. 0 admits it like any other request.",
     ] = 0
+    deadline_spare_settle_ms: A[
+        int,
+        "With --deadline-spare-slots: a slot counts as spare only after fewer than that many requests have been running for this long. It keeps the slot of a request that just finished for the next request of the same client.",
+    ] = 0
     retraction_policy: A[
         str,
         Arg(

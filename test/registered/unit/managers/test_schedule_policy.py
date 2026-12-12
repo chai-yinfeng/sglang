@@ -1,3 +1,4 @@
+import time
 import unittest
 from array import array
 from unittest.mock import patch
@@ -287,6 +288,26 @@ class TestRequestDeadline(CustomTestCase):
         # At its deadline it is an ordinary request; 0 slots turns the rule off.
         self.assertFalse(held(slack, running=9, slots=2, now=5.0))
         self.assertFalse(held(slack, running=9, slots=0))
+
+    def test_a_slot_is_spare_only_after_it_stayed_free_for_the_settle_time(self):
+        """A slot that a request just left is kept for the client's next request."""
+        s = Scheduler.__new__(Scheduler)
+        s._has_request_deadlines, s.deadline_spare_slots = True, 1
+        s.deadline_spare_settle_s, s.chunked_req = 0.05, None
+        slack = self.req("slack", 0, arrived=0.0, in_s=1e9)
+        slack.deadline_at = float("inf")
+        busy, idle = (
+            ScheduleBatch(reqs=[self.req("d", 0, arrived=0.0)]),
+            ScheduleBatch(reqs=[]),
+        )
+        self.assertTrue(s._deadline_holds(slack, busy, []))
+        self.assertTrue(s._deadline_holds(slack, idle, []))
+        time.sleep(0.06)
+        self.assertFalse(s._deadline_holds(slack, idle, []))
+        # Without a settle time the freed slot is spare at once.
+        s.deadline_spare_settle_s = 0.0
+        self.assertTrue(s._deadline_holds(slack, busy, []))
+        self.assertFalse(s._deadline_holds(slack, idle, []))
 
     def test_scheduler_drops_an_expired_request_once_and_raises_once(self):
         """An expired request leaves the waiting queue with one abort; a later
