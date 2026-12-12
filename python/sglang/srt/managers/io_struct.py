@@ -437,6 +437,11 @@ class GenerateReqInput:
     # only. See io_struct.DeadlineParams.
     deadline: Optional[Dict[str, Any]] = None
 
+    # Milliseconds the request's cached prefix stays on the device after it
+    # finishes, for the client's next request; single requests only. Capped by
+    # --prefix-linger-max-ms, and ignored when that is 0.
+    linger_ms: Optional[int] = None
+
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
         if isinstance(self.rid, list):
@@ -497,6 +502,8 @@ class GenerateReqInput:
             self._validate_jc_pin_on_finish()
         if self.deadline is not None:
             self._validate_deadline()
+        if self.linger_ms is not None:
+            self._validate_linger_ms()
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -548,6 +555,13 @@ class GenerateReqInput:
             )
         ):
             raise ValueError('jc_pin_on_finish must be {} or {"ttl_s": <number>}.')
+
+    def _validate_linger_ms(self):
+        if not self.is_single:
+            raise ValueError("linger_ms is not supported for batch requests.")
+        v = self.linger_ms
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise ValueError("linger_ms must be a non-negative integer.")
 
     def _validate_deadline(self):
         if not self.is_single:
@@ -1317,6 +1331,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     jc_pin_on_finish: Optional[PinOnFinishParams] = None
     # GenerateReqInput.deadline. A defaulted tail field, as the two above.
     deadline: Optional[DeadlineParams] = None
+    # GenerateReqInput.linger_ms. A defaulted tail field, as the three above.
+    linger_ms: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

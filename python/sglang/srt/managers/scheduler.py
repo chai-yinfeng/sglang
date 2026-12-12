@@ -236,6 +236,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.prefix_linger import PrefixLinger
 from sglang.srt.managers.prefix_residency import PrefixResidencyTrace
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
@@ -566,6 +567,8 @@ class Scheduler(
     _deadline_hold_rounds: int = 0
     # --trace-prefix-residency; same reason.
     prefix_residency_trace = PrefixResidencyTrace(enabled=False)
+    # --prefix-linger-max-ms; same reason.
+    prefix_linger = PrefixLinger(max_s=0.0, tree_cache=None)
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -842,6 +845,7 @@ class Scheduler(
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
         self.init_prefix_residency_trace()
+        self.init_prefix_linger()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1680,6 +1684,13 @@ class Scheduler(
         """Create the per-request trace of prefix residency (--trace-prefix-residency)."""
         self.prefix_residency_trace = PrefixResidencyTrace(
             enabled=get_schedule().trace_prefix_residency
+        )
+
+    def init_prefix_linger(self):
+        """Create the holder of finished requests' prefixes (--prefix-linger-max-ms)."""
+        self.prefix_linger = PrefixLinger(
+            max_s=get_schedule().prefix_linger_max_ms / 1000,
+            tree_cache=self.tree_cache,
         )
 
     def init_soft_watchdog(self):
@@ -3279,6 +3290,7 @@ class Scheduler(
             if self.accept_request_deadlines and recv_req.deadline is not None:
                 arm_deadline(req, recv_req.deadline, now=time.perf_counter())
                 self._has_request_deadlines = True
+            self.prefix_linger.arm(req, linger_ms=recv_req.linger_ms)
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4163,6 +4175,7 @@ class Scheduler(
         self._process_hicache_events()
         self._apply_request_deadlines()
         self.prefix_residency_trace.on_step()
+        self.prefix_linger.release_expired()
 
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
@@ -5879,6 +5892,7 @@ class Scheduler(
                 self.jc_expired_pins.clear()
                 if self.jc_hybrid:
                     self.jc_mamba_captures.clear()
+            self.prefix_linger.forget()
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()

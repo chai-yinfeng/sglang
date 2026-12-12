@@ -449,6 +449,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
             # Joint checkpoint pin-on-finish: lock [0, cache_protected_len)
             # while req.lock still holds it.
             req.jc_finish_hold(req)
+        if req.finish_linger is not None:
+            req.finish_linger(req)
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)

@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import msgspec
 from sglang.srt.managers.io_struct import DeadlineParams
+from sglang.srt.managers.prefix_linger import PrefixLinger, linger_seconds
 from sglang.srt.managers.prefix_residency import AdmittedPrefix, PrefixResidencyTrace
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
@@ -235,6 +236,68 @@ class TestShortestPrefillFirst(CustomTestCase):
                 256,
             )
         )
+
+
+class _StubTreeLocks:
+    """The two tree calls PrefixLinger makes."""
+
+    def __init__(self):
+        self.unlocked = []
+
+    def lock(self, node):
+        return ("lock", node)
+
+    def unlock(self, lock):
+        self.unlocked.append(lock)
+
+
+class TestPrefixLinger(CustomTestCase):
+    """Request field linger_ms under --prefix-linger-max-ms (prefix_linger.py)."""
+
+    def finished_req(self, linger, *, rid, linger_ms, cached_len=100):
+        req = _make_req(rid, "a", [1, 2, 3], priority=0)
+        linger.arm(req, linger_ms=linger_ms)
+        req.last_node = rid
+        req.kv.cache_protected_len = cached_len
+        return req
+
+    def test_the_cap_bounds_the_request_and_zero_turns_it_off(self):
+        self.assertEqual(linger_seconds(50, max_s=2.0), 0.05)
+        self.assertEqual(linger_seconds(5000, max_s=2.0), 2.0)
+        self.assertEqual(linger_seconds(50, max_s=0.0), 0.0)
+        self.assertEqual(linger_seconds(None, max_s=2.0), 0.0)
+
+    def test_a_finished_prefix_is_unlocked_when_its_time_is_over(self):
+        tree, now = _StubTreeLocks(), [10.0]
+        linger = PrefixLinger(max_s=2.0, tree_cache=tree, clock=lambda: now[0])
+        short = self.finished_req(linger, rid="short", linger_ms=50)
+        long = self.finished_req(linger, rid="long", linger_ms=500)
+        short.finish_linger(short)
+        long.finish_linger(long)
+        self.assertIsNone(short.finish_linger)
+        now[0] = 10.04
+        linger.release_expired()
+        self.assertEqual(tree.unlocked, [])
+        now[0] = 10.06
+        linger.release_expired()
+        self.assertEqual(tree.unlocked, [("lock", "short")])
+        now[0] = 10.6
+        linger.release_expired()
+        self.assertEqual(tree.unlocked, [("lock", "short"), ("lock", "long")])
+
+    def test_nothing_is_held_without_the_field_or_without_cached_tokens(self):
+        tree = _StubTreeLocks()
+        linger = PrefixLinger(max_s=2.0, tree_cache=tree, clock=lambda: 0.0)
+        plain = self.finished_req(linger, rid="plain", linger_ms=None)
+        self.assertIsNone(plain.finish_linger)
+        empty = self.finished_req(linger, rid="empty", linger_ms=50, cached_len=0)
+        empty.finish_linger(empty)
+        linger._clock = lambda: 100.0
+        linger.release_expired()
+        self.assertEqual(tree.unlocked, [])
+        off = PrefixLinger(max_s=0.0, tree_cache=None)
+        ignored = self.finished_req(off, rid="ignored", linger_ms=50)
+        self.assertIsNone(ignored.finish_linger)
 
 
 class TestPrefixResidency(CustomTestCase):

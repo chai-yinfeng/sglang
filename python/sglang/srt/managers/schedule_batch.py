@@ -1227,6 +1227,10 @@ class Req(ReqDllmMixin):
         # chunk merges into meta_info (None when not asked).
         self.jc_finish_hold: Optional[Callable[[Req], None]] = None
         self.jc_pin_ttl_s: Optional[float] = None
+        # Request field linger_ms: finish_linger is the scheduler's hook, called
+        # like jc_finish_hold; linger_s is how long it then holds the prefix.
+        self.finish_linger: Optional[Callable[[Req], None]] = None
+        self.linger_s: float = 0.0
         self.jc_pin_outcome: Optional[Dict[str, Any]] = None
         # Joint checkpoint on hybrid (mamba) models: the position a pending pin
         # captures the recurrent state at when decode reaches it, and, on a

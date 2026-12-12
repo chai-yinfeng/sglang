@@ -1644,6 +1644,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 deadline=(
                     DeadlineParams(**obj.deadline) if obj.deadline is not None else None
                 ),
+                linger_ms=obj.linger_ms,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
