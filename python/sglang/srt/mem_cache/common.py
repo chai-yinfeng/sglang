@@ -218,6 +218,13 @@ def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     )
 
 
+def device_resident_prefix_len(req: Req, tree_cache: BasePrefixCache) -> int:
+    """Tokens of req's input cached on the device now; the tree is not touched."""
+    return tree_cache.device_resident_prefix_len(
+        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+    )
+
+
 def match_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,

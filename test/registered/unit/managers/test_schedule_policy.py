@@ -3,7 +3,9 @@ import unittest
 from array import array
 from unittest.mock import patch
 
+import msgspec
 from sglang.srt.managers.io_struct import DeadlineParams
+from sglang.srt.managers.prefix_residency import AdmittedPrefix, PrefixResidencyTrace
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
     holds_for_spare_capacity,
@@ -233,6 +235,64 @@ class TestShortestPrefillFirst(CustomTestCase):
                 256,
             )
         )
+
+
+class TestPrefixResidency(CustomTestCase):
+    """--trace-prefix-residency: one record per request, logged at its admission."""
+
+    def arrive(self, trace, req):
+        trace.on_arrival(
+            req,
+            tree_cache=RadixCache.create_simulated(),
+            free_tokens=4096,
+            num_running=2,
+            num_waiting=1,
+            chunk_in_progress=True,
+        )
+
+    def test_the_record_splits_the_prefix_into_device_and_loaded_back(self):
+        trace = PrefixResidencyTrace(enabled=True)
+        req = _make_req("r", "a", [1, 2, 3], priority=100)
+        self.arrive(trace, req)
+        trace.on_step()
+        trace.on_passed_over(req, reason="NO_TOKEN")
+        trace.on_step()
+        trace.on_passed_over(req, reason="NO_TOKEN")
+        # Put back in the queue: the first arrival stays.
+        self.arrive(trace, req)
+        trace.on_step()
+        req.full_untruncated_fill_ids = array("q", range(100))
+        req.host_hit_length = 60
+        req.host_loaded_length = 60
+        req.prefix_len = 90
+        with self.assertLogs("sglang.srt.managers.prefix_residency", "INFO") as logs:
+            trace.on_admitted(req)
+        line = logs.records[0].getMessage()
+        self.assertTrue(line.startswith("prefix_residency "))
+        record = msgspec.json.decode(line.split(" ", 1)[1], type=AdmittedPrefix)
+        self.assertEqual(record.rid, "r")
+        self.assertEqual(record.priority, 100)
+        self.assertEqual(record.steps, 3)
+        self.assertEqual(record.input_tokens, 100)
+        self.assertEqual(record.device_at_admission, 30)
+        self.assertEqual(record.host_loaded, 60)
+        self.assertEqual(record.passed_over, {"NO_TOKEN": 2})
+        self.assertEqual(record.running_on_arrival, 2)
+        self.assertTrue(record.chunk_on_arrival)
+        self.assertIsNone(req.prefix_residency)
+        # Admitted again (a later chunk): nothing more is logged.
+        with self.assertNoLogs("sglang.srt.managers.prefix_residency", "INFO"):
+            trace.on_admitted(req)
+
+    def test_a_disabled_trace_records_nothing(self):
+        trace = PrefixResidencyTrace(enabled=False)
+        req = _make_req("r", "a", [1, 2, 3], priority=0)
+        self.arrive(trace, req)
+        trace.on_step()
+        trace.on_passed_over(req, reason="NO_TOKEN")
+        self.assertIsNone(req.prefix_residency)
+        with self.assertNoLogs("sglang.srt.managers.prefix_residency", "INFO"):
+            trace.on_admitted(req)
 
 
 class TestRequestDeadline(CustomTestCase):

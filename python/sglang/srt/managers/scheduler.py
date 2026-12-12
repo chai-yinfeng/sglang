@@ -219,12 +219,6 @@ from sglang.srt.managers.io_struct import (
     sock_send,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
-from sglang.srt.managers.request_deadline import (
-    arm_deadline,
-    holds_for_spare_capacity,
-    slots_taken_at,
-    sweep_deadlines,
-)
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -241,6 +235,13 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
+)
+from sglang.srt.managers.prefix_residency import PrefixResidencyTrace
+from sglang.srt.managers.request_deadline import (
+    arm_deadline,
+    holds_for_spare_capacity,
+    slots_taken_at,
+    sweep_deadlines,
 )
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
@@ -563,6 +564,8 @@ class Scheduler(
     _deadline_slots_taken_at: float = float("-inf")
     _has_request_deadlines: bool = False
     _deadline_hold_rounds: int = 0
+    # --trace-prefix-residency; same reason.
+    prefix_residency_trace = PrefixResidencyTrace(enabled=False)
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -838,6 +841,7 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self.init_prefix_residency_trace()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1671,6 +1675,12 @@ class Scheduler(
         self._priority_chunk_yield_refused: Set[str] = set()
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+
+    def init_prefix_residency_trace(self):
+        """Create the per-request trace of prefix residency (--trace-prefix-residency)."""
+        self.prefix_residency_trace = PrefixResidencyTrace(
+            enabled=get_schedule().trace_prefix_residency
+        )
 
     def init_soft_watchdog(self):
         if (x := get_device().soft_watchdog_timeout) is not None:
@@ -3737,6 +3747,15 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
+            if not is_retracted:
+                self.prefix_residency_trace.on_arrival(
+                    req,
+                    tree_cache=self.tree_cache,
+                    free_tokens=self.token_to_kv_pool_allocator.available_size(),
+                    num_running=len(self.running_batch.reqs),
+                    num_waiting=len(self.waiting_queue) - 1,
+                    chunk_in_progress=self.chunked_req is not None,
+                )
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -4143,6 +4162,7 @@ class Scheduler(
         self.process_pending_chunked_abort()
         self._process_hicache_events()
         self._apply_request_deadlines()
+        self.prefix_residency_trace.on_step()
 
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
@@ -4493,11 +4513,13 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.budget_state() == AddReqResult.OTHER:
+                self.prefix_residency_trace.on_passed_over(req, reason="BUDGET")
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 continue
             if self._deadline_holds(req, running_batch, adder.can_run_list):
                 deadline_held = True
+                self.prefix_residency_trace.on_passed_over(req, reason="DEADLINE")
                 continue
 
             # A forward batch runs one pooling mode, so setwise readout requests
@@ -4526,6 +4548,7 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    self.prefix_residency_trace.on_passed_over(req, reason="BATCH_FULL")
                     break
 
             if self.enable_hicache_storage or self.enable_lmcache:
@@ -4596,6 +4619,7 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
+                    self.prefix_residency_trace.on_passed_over(req, reason=res.name)
                     # init_next_round_input() may stage deferred Mamba COW/clear
                     # metadata before add_one_req() rejects the request.
                     req.kv.mamba_cow_src_index = None
@@ -4622,6 +4646,8 @@ class Scheduler(
             return None, running_batch
 
         can_run_set = set(can_run_list)
+        for req in can_run_list:
+            self.prefix_residency_trace.on_admitted(req)
         retries = self.tree_cache.storage_prefetch_retries
         if self.enable_hicache_storage and retries is not None:
             for req in can_run_list:
@@ -7213,7 +7239,9 @@ class Scheduler(
         taken = sum(r.extend_len for r in admitted)
         return taken + extend <= limit
 
-    def _jc_chunked_req_remaining_tokens(self, adder: PrefillAdder, *, start: int) -> int:
+    def _jc_chunked_req_remaining_tokens(
+        self, adder: PrefillAdder, *, start: int
+    ) -> int:
         """KV tokens self.chunked_req still needs from input position ``start``
         (that input, the allocation page and its decode headroom), charged in
         a round it sits out (start: its prefix_len) and, past the chunk it
@@ -7653,8 +7681,7 @@ class Scheduler(
             )
             if others > limit:
                 return (
-                    f"{refusal}; the other holds alone keep {others} > limit "
-                    f"{limit}",
+                    f"{refusal}; the other holds alone keep {others} > limit {limit}",
                     [],
                     None,
                 )

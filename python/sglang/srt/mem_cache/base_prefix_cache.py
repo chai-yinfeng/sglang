@@ -458,6 +458,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Bump LRU recency along ``key``'s cached path. Unlike ``match_prefix``,
         never allocates, loads, or queries external tiers."""
 
+    def device_resident_prefix_len(self, key: RadixKey) -> int:
+        """Tokens of ``key`` cached on the device; reads the tree without touching it."""
+        return 0
+
     def dfs_weight_order(self, node_handles: Sequence[Any]) -> list[int]:
         """Return request indices in depth-first, subtree-weight order."""
         return _dfs_weight_order(self.root_node, node_handles, self.resolve_node_handle)

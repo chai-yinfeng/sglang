@@ -654,6 +654,12 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.match_prefix(MatchPrefixParams(key=key))
         self._apply_cache_actions(result.cache_actions)
 
+    def device_resident_prefix_len(self, key: RadixKey) -> int:
+        if self.disable:
+            return 0
+        matched_len, _, _ = self.tree_core.match_full_device_prefix(key)
+        return matched_len
+
     def supports_prefix_sharing(self) -> bool:
         return not self.disable
 

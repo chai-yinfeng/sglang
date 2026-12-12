@@ -139,6 +139,10 @@ class Schedule(msgspec.Struct):
         int,
         "With --deadline-spare-slots: a slot counts as spare only after fewer than that many requests have been running for this long. It keeps the slot of a request that just finished for the next request of the same client.",
     ] = 0
+    trace_prefix_residency: A[
+        bool,
+        "Log one `prefix_residency` line per request admitted for prefill: how much of its cached prefix was on the device when it arrived and when it was admitted, what was loaded back from the host tier, and what kept it waiting.",
+    ] = False
     retraction_policy: A[
         str,
         Arg(
