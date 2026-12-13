@@ -280,6 +280,33 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.can_run_list, [])
         self.assertIsNone(req.extend_end)
 
+    def test_deferred_load_back_is_not_started_twice_in_one_pass(self):
+        """A request whose host-tier copy was started this pass stays queued:
+        a second admission attempt in the same pass must not find the copy
+        refused and recompute the prefix."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.has_free_load_back_slot.return_value = True
+        self.mock_token_allocator.available_size.return_value = 32768
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=256, defer_load_back=True
+        )
+        req = self.create_shared_req("host-hit")
+        req.full_untruncated_fill_ids = list(range(1024))
+        req.host_hit_length = 768
+        req.best_match_node = req.last_node
+        req.needs_host_load_back.return_value = True
+        # The first call starts the copy; the tree refuses a second one.
+        self.mock_tree_cache.init_load_back.side_effect = [
+            (768, req.last_node),
+            (0, req.last_node),
+        ]
+        for _ in range(2):
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.mock_tree_cache.init_load_back.assert_called_once()
+        self.assertTrue(adder.defers(req))
+        self.assertEqual(adder.can_run_list, [])
+
     def test_shortest_prefill_preserves_memory_admission(self):
         adder = self.create_shortest_prefill_adder()
         self.mock_token_allocator.available_size.return_value = 256

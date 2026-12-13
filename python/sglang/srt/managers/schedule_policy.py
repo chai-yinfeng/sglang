@@ -794,6 +794,10 @@ class PrefillAdder:
             else max_running_reqs * self.dllm_block_size
         )
 
+    def defers(self, req: Req) -> bool:
+        """Whether this pass queued req's load-back and left req in the waiting queue."""
+        return any(d.rid == req.rid for d in self.deferred_load_backs)
+
     def _get_running_request_total_token_offset(self, req: Req) -> int:
         # Fixed-length requests cannot benefit from the early-EOS estimate.
         ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
@@ -1483,8 +1487,11 @@ class PrefillAdder:
                 self.defer_load_back and self.kv_shard_scratch_spec is None
             )
             if req.needs_host_load_back():
-                if defers_load_back and not self.tree_cache.has_free_load_back_slot():
-                    # Every transfer event is in flight; try again next round.
+                if defers_load_back and (
+                    self.defers(req) or not self.tree_cache.has_free_load_back_slot()
+                ):
+                    # Its copy is already queued (a retry in the same round), or
+                    # every transfer event is in flight: try again next round.
                     return self.budget_state()
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.

@@ -8081,7 +8081,11 @@ class Scheduler(
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
-            return bool(adder.can_run_list) and adder.can_run_list[-1] is req
+            # --defer-load-back: the room was found and the copy is queued;
+            # the request is admitted in a later round.
+            return (
+                bool(adder.can_run_list) and adder.can_run_list[-1] is req
+            ) or adder.defers(req)
 
         self._jc_relieve_memory_pressure(
             admitted,
