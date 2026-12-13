@@ -1231,6 +1231,8 @@ class Req(ReqDllmMixin):
         # like jc_finish_hold; linger_s is how long it then holds the prefix.
         self.finish_linger: Optional[Callable[[Req], None]] = None
         self.linger_s: float = 0.0
+        # Request field reload_only, when --enable-prefix-reload takes it.
+        self.reload_only: bool = False
         self.jc_pin_outcome: Optional[Dict[str, Any]] = None
         # Joint checkpoint on hybrid (mamba) models: the position a pending pin
         # captures the recurrent state at when decode reaches it, and, on a

@@ -143,6 +143,10 @@ class Schedule(msgspec.Struct):
         int,
         "Longest time a finished request's cached prefix stays locked on the device when the request asked for it (the request field `linger_ms`: the client's next request on the same prefix follows). 0 ignores the field.",
     ] = 0
+    enable_prefix_reload: A[
+        bool,
+        "Serve the request field `reload_only`: the prompt's cached prefix is loaded back from the host tier to the device outside any batch, so running requests keep decoding during the copy, and held there for the request's `linger_ms`. No tokens are generated. Without this flag such a request runs as an ordinary one.",
+    ] = False
     trace_prefix_residency: A[
         bool,
         "Log one `prefix_residency` line per request admitted for prefill: how much of its cached prefix was on the device when it arrived and when it was admitted, what was loaded back from the host tier, and what kept it waiting.",

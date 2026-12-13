@@ -4,15 +4,21 @@ from array import array
 from unittest.mock import patch
 
 import msgspec
+
 from sglang.srt.managers.io_struct import DeadlineParams
 from sglang.srt.managers.prefix_linger import PrefixLinger, linger_seconds
+from sglang.srt.managers.prefix_reload import (
+    PrefixReload,
+    reload_quota,
+    tokens_owed,
+)
 from sglang.srt.managers.prefix_residency import AdmittedPrefix, PrefixResidencyTrace
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
     holds_for_spare_capacity,
     sweep_deadlines,
 )
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -298,6 +304,163 @@ class TestPrefixLinger(CustomTestCase):
         off = PrefixLinger(max_s=0.0, tree_cache=None)
         ignored = self.finished_req(off, rid="ignored", linger_ms=50)
         self.assertIsNone(ignored.finish_linger)
+
+
+class _StubCounter:
+    def __init__(self):
+        self.producer_index = -1
+
+
+class _StubController:
+    def __init__(self):
+        self.layer_done_counter = _StubCounter()
+
+
+class _StubReloadCache(_StubTreeLocks):
+    """The tree calls PrefixReload makes; `host` is what init_load_back loads back."""
+
+    def __init__(self, *, loadable=True, free_slot=True):
+        super().__init__()
+        self.loadable = loadable
+        self.free_slot = free_slot
+        self.quotas = []
+        self.transfers_done = False
+        self.cache_controller = _StubController()
+
+    def has_free_load_back_slot(self):
+        return self.free_slot
+
+    def evictable_size(self):
+        return 1000
+
+    def init_load_back(self, params):
+        self.quotas.append(params.mem_quota)
+        if not self.loadable or params.host_hit_length > params.mem_quota:
+            return 0, params.req.last_node
+        return params.host_hit_length, params.best_match_node
+
+    def ready_to_load_host_cache(self):
+        self.cache_controller.layer_done_counter.producer_index += 1
+        return self.cache_controller.layer_done_counter.producer_index
+
+    def is_load_back_event_done(self, index):
+        return self.transfers_done
+
+
+class _StubAllocator:
+    def available_size(self):
+        return 500
+
+
+class TestPrefixReload(CustomTestCase):
+    """Request field reload_only under --enable-prefix-reload (prefix_reload.py)."""
+
+    def setUp(self):
+        self.now = [10.0]
+        self.cache = _StubReloadCache()
+        self.linger = PrefixLinger(
+            max_s=2.0, tree_cache=self.cache, clock=lambda: self.now[0]
+        )
+        self.reload = self.make_reload(self.cache)
+        # The stub cache has no tree to match in; each test sets the match itself.
+        patcher = patch.object(Req, "init_next_round_input", lambda req, cache: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make_reload(self, cache, *, enabled=True):
+        return PrefixReload(
+            enabled=enabled,
+            tree_cache=cache,
+            allocator=_StubAllocator(),
+            linger=self.linger,
+            max_new_tokens_cap=4096,
+            clock=lambda: self.now[0],
+        )
+
+    def submit(self, rid, *, device, host, linger_ms=300, reload=None):
+        reload = reload or self.reload
+        req = _make_req(rid, "a", [1, 2, 3], priority=0)
+        self.linger.arm(req, linger_ms=linger_ms)
+        reload.arm(req, reload_only=True)
+        req.prefix_len, req.host_hit_length = device, host
+        req.last_node, req.best_match_node = f"{rid}-device", f"{rid}-host"
+        if reload.takes(req):
+            reload.submit(req)
+        return req
+
+    def run_pending(self, running=()):
+        return self.reload.run_pending(running_reqs=list(running), new_token_ratio=0.5)
+
+    def test_a_host_prefix_is_loaded_back_held_and_answered_with_no_tokens(self):
+        req = self.submit("r", device=200, host=800)
+        self.assertEqual(self.run_pending(), [req])
+        self.assertFalse(self.reload.has_pending())
+        self.assertEqual(
+            self.cache.cache_controller.layer_done_counter.producer_index, 0
+        )
+        self.assertEqual(req.finished_reason.to_json(), {"type": "length", "length": 0})
+        self.assertEqual((req.cached_tokens, len(req.output_ids)), (1000, 0))
+        self.assertEqual(req.last_node, "r-host")
+        self.now[0] = 10.31
+        self.linger.release_expired()
+        self.assertEqual(self.cache.unlocked, [("lock", "r-host")])
+
+    def test_a_resident_prefix_is_held_without_a_transfer(self):
+        req = self.submit("r", device=1000, host=0)
+        self.assertEqual(self.run_pending(), [req])
+        self.assertEqual(
+            self.cache.cache_controller.layer_done_counter.producer_index, -1
+        )
+        self.now[0] = 11.0
+        self.linger.release_expired()
+        self.assertEqual(self.cache.unlocked, [("lock", "r-device")])
+
+    def test_running_requests_keep_the_room_their_output_needs(self):
+        running = _make_req("run", "a", [1, 2, 3], SamplingParams(max_new_tokens=2000))
+        running.extend_end = 3
+        self.assertEqual(
+            tokens_owed(running, max_new_tokens_cap=4096, new_token_ratio=0.5), 1000
+        )
+        self.assertEqual(
+            reload_quota(free_tokens=500, evictable_tokens=1000, reserved_tokens=1000),
+            500,
+        )
+        req = self.submit("r", device=0, host=800)
+        self.assertEqual(self.run_pending(running=[running]), [req])
+        self.assertEqual(self.cache.quotas, [500])
+        # Nothing loaded and nothing on the device: nothing to hold.
+        self.assertEqual((req.cached_tokens, req.last_node), (0, "r-device"))
+        self.now[0] = 100.0
+        self.linger.release_expired()
+        self.assertEqual(self.cache.unlocked, [])
+
+    def test_with_every_transfer_slot_taken_it_retries_then_gives_up(self):
+        self.cache.free_slot = False
+        req = self.submit("r", device=0, host=800)
+        self.assertEqual(self.run_pending(), [])
+        self.assertTrue(self.reload.has_pending())
+        self.now[0] = 10.3
+        self.assertEqual(self.run_pending(), [req])
+        self.assertEqual(req.cached_tokens, 0)
+
+    def test_a_prefill_batch_waits_for_a_transfer_still_in_flight(self):
+        self.assertEqual(self.reload.consumer_index(own=-1), -1)
+        self.submit("r", device=0, host=800)
+        self.run_pending()
+        self.assertEqual(self.reload.consumer_index(own=-1), 0)
+        self.assertEqual(self.reload.consumer_index(own=2), 2)
+        self.cache.transfers_done = True
+        self.assertEqual(self.reload.consumer_index(own=-1), -1)
+
+    def test_off_or_failed_validation_leaves_the_request_to_the_queue(self):
+        off = self.make_reload(self.cache, enabled=False)
+        req = self.submit("r", device=0, host=800, reload=off)
+        self.assertFalse(off.takes(req))
+        self.assertFalse(off.has_pending())
+        rejected = _make_req("x", "a", [1, 2, 3], priority=0)
+        self.reload.arm(rejected, reload_only=True)
+        rejected.to_finish = FINISH_ABORT("too long")
+        self.assertFalse(self.reload.takes(rejected))
 
 
 class TestPrefixResidency(CustomTestCase):

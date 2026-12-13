@@ -237,6 +237,7 @@ from sglang.srt.managers.prefill_delayer import (
     RecentPrefillBatchSizeTracker,
 )
 from sglang.srt.managers.prefix_linger import PrefixLinger
+from sglang.srt.managers.prefix_reload import PrefixReload
 from sglang.srt.managers.prefix_residency import PrefixResidencyTrace
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
@@ -254,6 +255,7 @@ from sglang.srt.managers.schedule_batch import (
     retract_all,
 )
 from sglang.srt.managers.schedule_policy import (
+    CLIP_MAX_NEW_TOKENS,
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
@@ -569,6 +571,10 @@ class Scheduler(
     prefix_residency_trace = PrefixResidencyTrace(enabled=False)
     # --prefix-linger-max-ms; same reason.
     prefix_linger = PrefixLinger(max_s=0.0, tree_cache=None)
+    # --enable-prefix-reload; same reason.
+    prefix_reload = PrefixReload(
+        enabled=False, tree_cache=None, allocator=None, linger=None
+    )
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -846,6 +852,7 @@ class Scheduler(
         self.init_schedule_policy()
         self.init_prefix_residency_trace()
         self.init_prefix_linger()
+        self.init_prefix_reload()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1691,6 +1698,20 @@ class Scheduler(
         self.prefix_linger = PrefixLinger(
             max_s=get_schedule().prefix_linger_max_ms / 1000,
             tree_cache=self.tree_cache,
+        )
+
+    def init_prefix_reload(self):
+        """Create the server of reload_only requests (--enable-prefix-reload)."""
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        self.prefix_reload = PrefixReload(
+            enabled=get_schedule().enable_prefix_reload
+            and self.enable_hierarchical_cache
+            and isinstance(self.tree_cache, UnifiedRadixCache),
+            tree_cache=self.tree_cache,
+            allocator=self.token_to_kv_pool_allocator,
+            linger=self.prefix_linger,
+            max_new_tokens_cap=CLIP_MAX_NEW_TOKENS,
         )
 
     def init_soft_watchdog(self):
@@ -3291,6 +3312,7 @@ class Scheduler(
                 arm_deadline(req, recv_req.deadline, now=time.perf_counter())
                 self._has_request_deadlines = True
             self.prefix_linger.arm(req, linger_ms=recv_req.linger_ms)
+            self.prefix_reload.arm(req, reload_only=recv_req.reload_only)
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -3757,6 +3779,9 @@ class Scheduler(
             if self._abort_on_queued_limit(req):
                 self._release_aborted_request(req)
                 return
+            if self.prefix_reload.takes(req):
+                self.prefix_reload.submit(req)
+                return
             self._prefetch_kvcache(req)
             self.waiting_queue.append(req)
             if not is_retracted:
@@ -4167,6 +4192,20 @@ class Scheduler(
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 
+    def _serve_prefix_reloads(self):
+        """Load reload_only requests' prefixes back between two batches and answer them."""
+        if not self.prefix_reload.has_pending():
+            return
+        in_flight = self.running_batch.reqs + (
+            [self.chunked_req] if self.chunked_req is not None else []
+        )
+        answered = self.prefix_reload.run_pending(
+            running_reqs=in_flight,
+            new_token_ratio=self.new_token_ratio_tracker.current,
+        )
+        if answered:
+            self.output_streamer.stream_output(answered, False)
+
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
@@ -4176,6 +4215,7 @@ class Scheduler(
         self._apply_request_deadlines()
         self.prefix_residency_trace.on_step()
         self.prefix_linger.release_expired()
+        self._serve_prefix_reloads()
 
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
@@ -4707,8 +4747,8 @@ class Scheduler(
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
+            new_batch.hicache_consumer_index = self.prefix_reload.consumer_index(
+                own=self.tree_cache.ready_to_load_host_cache()
             )
 
         new_batch.prepare_for_extend()
@@ -5893,6 +5933,7 @@ class Scheduler(
                 if self.jc_hybrid:
                     self.jc_mamba_captures.clear()
             self.prefix_linger.forget()
+            self.prefix_reload.forget()
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()

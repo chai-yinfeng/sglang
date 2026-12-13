@@ -72,12 +72,16 @@ class PrefixLinger:
         num_tokens = req.kv.cache_protected_len
         if num_tokens <= 0:
             return
-        lock = self._tree_cache.lock(req.last_node)
+        self.hold_node(node=req.last_node, num_tokens=num_tokens, linger_s=req.linger_s)
+
+    def hold_node(self, *, node: Any, num_tokens: int, linger_s: float) -> None:
+        """Lock the device prefix ending at `node` for `linger_s`."""
+        lock = self._tree_cache.lock(node)
         if lock is None:
             return
         self._held.append(
             LingeringPrefix(
-                expires_at=self._clock() + req.linger_s,
+                expires_at=self._clock() + linger_s,
                 lock=lock,
                 num_tokens=num_tokens,
             )

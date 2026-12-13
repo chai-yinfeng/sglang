@@ -442,6 +442,11 @@ class GenerateReqInput:
     # --prefix-linger-max-ms, and ignored when that is 0.
     linger_ms: Optional[int] = None
 
+    # Generate nothing: load the prompt's cached prefix back to the device,
+    # outside any batch, and hold it there for linger_ms. Single requests only;
+    # an ordinary request without --enable-prefix-reload.
+    reload_only: Optional[bool] = None
+
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
         if isinstance(self.rid, list):
@@ -504,6 +509,8 @@ class GenerateReqInput:
             self._validate_deadline()
         if self.linger_ms is not None:
             self._validate_linger_ms()
+        if self.reload_only and not self.is_single:
+            raise ValueError("reload_only is not supported for batch requests.")
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -1333,6 +1340,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     deadline: Optional[DeadlineParams] = None
     # GenerateReqInput.linger_ms. A defaulted tail field, as the three above.
     linger_ms: Optional[int] = None
+    # GenerateReqInput.reload_only. A defaulted tail field, as the four above.
+    reload_only: Optional[bool] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)
