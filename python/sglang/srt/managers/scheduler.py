@@ -1701,13 +1701,19 @@ class Scheduler(
         )
 
     def init_prefix_reload(self):
-        """Create the server of reload_only requests (--enable-prefix-reload)."""
+        """Create the starter of load-backs no batch waits for (--enable-prefix-reload, --defer-load-back)."""
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
+        supported = (
+            self.enable_hierarchical_cache
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and not self.tree_cache.supports_mamba()
+            and DisaggregationMode(get_disagg().disaggregation_mode)
+            == DisaggregationMode.NULL
+        )
         self.prefix_reload = PrefixReload(
-            enabled=get_schedule().enable_prefix_reload
-            and self.enable_hierarchical_cache
-            and isinstance(self.tree_cache, UnifiedRadixCache),
+            enabled=get_schedule().enable_prefix_reload and supported,
+            defers=get_schedule().defer_load_back and supported,
             tree_cache=self.tree_cache,
             allocator=self.token_to_kv_pool_allocator,
             linger=self.prefix_linger,
@@ -4510,6 +4516,7 @@ class Scheduler(
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
+            defer_load_back=self.prefix_reload.defers,
         )
 
         # The chunked request sits out an exclusive step (_jc_admit_first_exclusive,
@@ -4625,6 +4632,9 @@ class Scheduler(
                     req.host_hit_is_storage = False
 
             req.init_next_round_input(self.tree_cache)
+            if self.prefix_reload.waits_for_copy(req):
+                self.prefix_residency_trace.on_passed_over(req, reason="RELOAD")
+                continue
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
@@ -4687,6 +4697,7 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
         self._log_deadline_holds(deadline_held)
+        self.prefix_reload.start_deferred(adder.deferred_load_backs)
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -4747,8 +4758,8 @@ class Scheduler(
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = self.prefix_reload.consumer_index(
-                own=self.tree_cache.ready_to_load_host_cache()
+            new_batch.hicache_consumer_index = (
+                self.tree_cache.ready_to_load_host_cache()
             )
 
         new_batch.prepare_for_extend()
@@ -5753,6 +5764,8 @@ class Scheduler(
             and (self.last_batch is None or self.last_batch.is_empty())
             and (not self.enable_overlap or len(self.result_queue) == 0)
             and self._pp_microbatches_drained()
+            # A reload_only request waiting for a transfer slot.
+            and not self.prefix_reload.has_pending()
         )
 
         # Waiting queues: waiting + bootstrapping + preallocation + kv transfer (decode)

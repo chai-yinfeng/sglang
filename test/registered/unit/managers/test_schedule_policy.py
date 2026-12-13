@@ -10,6 +10,7 @@ from sglang.srt.managers.prefix_linger import PrefixLinger, linger_seconds
 from sglang.srt.managers.prefix_reload import (
     PrefixReload,
     reload_quota,
+    shared_tokens,
     tokens_owed,
 )
 from sglang.srt.managers.prefix_residency import AdmittedPrefix, PrefixResidencyTrace
@@ -19,7 +20,11 @@ from sglang.srt.managers.request_deadline import (
     sweep_deadlines,
 )
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
-from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.managers.schedule_policy import (
+    CacheAwarePolicy,
+    DeferredLoadBack,
+    SchedulePolicy,
+)
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -307,6 +312,8 @@ class TestPrefixLinger(CustomTestCase):
 
 
 class _StubCounter:
+    num_counters = 3
+
     def __init__(self):
         self.producer_index = -1
 
@@ -314,21 +321,23 @@ class _StubCounter:
 class _StubController:
     def __init__(self):
         self.layer_done_counter = _StubCounter()
+        self.ack_load_queue = []
 
 
 class _StubReloadCache(_StubTreeLocks):
     """The tree calls PrefixReload makes; `host` is what init_load_back loads back."""
 
-    def __init__(self, *, loadable=True, free_slot=True):
+    def __init__(self, *, loadable=True):
         super().__init__()
         self.loadable = loadable
-        self.free_slot = free_slot
         self.quotas = []
         self.transfers_done = False
         self.cache_controller = _StubController()
+        # node -> root-to-node path of (node, start, end)
+        self.paths = {}
 
-    def has_free_load_back_slot(self):
-        return self.free_slot
+    def path_spans(self, node):
+        return self.paths.get(node, [])
 
     def evictable_size(self):
         return 1000
@@ -367,9 +376,10 @@ class TestPrefixReload(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def make_reload(self, cache, *, enabled=True):
+    def make_reload(self, cache, *, enabled=True, defers=False):
         return PrefixReload(
             enabled=enabled,
+            defers=defers,
             tree_cache=cache,
             allocator=_StubAllocator(),
             linger=self.linger,
@@ -434,23 +444,65 @@ class TestPrefixReload(CustomTestCase):
         self.linger.release_expired()
         self.assertEqual(self.cache.unlocked, [])
 
-    def test_with_every_transfer_slot_taken_it_retries_then_gives_up(self):
-        self.cache.free_slot = False
+    def test_with_a_transfer_in_flight_it_retries_then_gives_up(self):
+        # Batches load their own prefixes: one copy in flight leaves two events for them.
+        self.cache.cache_controller.ack_load_queue = ["copy"]
         req = self.submit("r", device=0, host=800)
         self.assertEqual(self.run_pending(), [])
         self.assertTrue(self.reload.has_pending())
-        self.now[0] = 10.3
+        self.now[0] = 10.6
         self.assertEqual(self.run_pending(), [req])
         self.assertEqual(req.cached_tokens, 0)
 
-    def test_a_prefill_batch_waits_for_a_transfer_still_in_flight(self):
-        self.assertEqual(self.reload.consumer_index(own=-1), -1)
-        self.submit("r", device=0, host=800)
-        self.run_pending()
-        self.assertEqual(self.reload.consumer_index(own=-1), 0)
-        self.assertEqual(self.reload.consumer_index(own=2), 2)
+    def test_with_deferred_load_backs_every_transfer_event_can_be_used(self):
+        self.cache.cache_controller.ack_load_queue = ["copy", "copy"]
+        deferring = self.make_reload(self.cache, defers=True)
+        req = self.submit("r", device=0, host=800, reload=deferring)
+        self.assertEqual(
+            deferring.run_pending(running_reqs=[], new_token_ratio=0.5), [req]
+        )
+        self.assertEqual(req.cached_tokens, 800)
+
+    def queued_req(self, rid, *, last_node):
+        req = _make_req(rid, "a", [1, 2, 3], priority=0)
+        req.last_node = last_node
+        return req
+
+    def test_a_request_reading_copied_tokens_waits_until_the_copy_lands(self):
+        system, history, turn = ("sys", 0, 100), ("hist", 100, 900), ("turn", 900, 950)
+        self.cache.paths = {
+            "sys": [system],
+            "hist": [system, history],
+            "turn": [system, history, turn],
+            "other": [system, ("other", 100, 500)],
+        }
+        self.assertEqual(shared_tokens([system, history, turn], [system, history]), 900)
+        self.assertEqual(
+            shared_tokens(self.cache.paths["other"], [system, history]), 100
+        )
+        same_session = self.queued_req("a", last_node="turn")
+        shares_system_prompt = self.queued_req("b", last_node="other")
+        self.assertFalse(self.reload.waits_for_copy(same_session))
+        # The session's history comes back from the host tier: tokens 100-900.
+        self.reload.start_deferred(
+            [DeferredLoadBack(rid="a", node="hist", first_token=100, num_tokens=800)]
+        )
+        self.assertEqual(
+            self.cache.cache_controller.layer_done_counter.producer_index, 0
+        )
+        self.assertTrue(self.reload.waits_for_copy(same_session))
+        self.assertFalse(self.reload.waits_for_copy(shares_system_prompt))
         self.cache.transfers_done = True
-        self.assertEqual(self.reload.consumer_index(own=-1), -1)
+        self.assertFalse(self.reload.waits_for_copy(same_session))
+
+    def test_a_reload_only_copy_keeps_its_readers_in_the_queue_too(self):
+        self.cache.paths = {"r-host": [("r-host", 0, 1000)]}
+        self.submit("r", device=200, host=800)
+        self.run_pending()
+        reader = self.queued_req("next", last_node="r-host")
+        self.assertTrue(self.reload.waits_for_copy(reader))
+        self.cache.transfers_done = True
+        self.assertFalse(self.reload.waits_for_copy(reader))
 
     def test_off_or_failed_validation_leaves_the_request_to_the_queue(self):
         off = self.make_reload(self.cache, enabled=False)

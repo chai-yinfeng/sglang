@@ -1,14 +1,17 @@
-"""A reload_only request: its cached prefix comes back to the device outside any batch.
+"""Host-to-device copies of cached prefixes that no batch waits for.
 
---enable-prefix-reload serves the request field. The copy runs on the transfer stream
-while decode batches keep running; the prefix is then held for the request's linger_ms.
+--enable-prefix-reload serves the request field reload_only: the prompt's prefix is
+loaded back between two batches and held for the request's linger_ms.
+--defer-load-back does the same for an ordinary request: the round that starts its
+load-back does not admit it. Either way the copy runs on the transfer stream while
+other batches run, and a request that reads the copied tokens waits in the queue.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
 
@@ -18,6 +21,7 @@ from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
 if TYPE_CHECKING:
     from sglang.srt.managers.prefix_linger import PrefixLinger
     from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.schedule_policy import DeferredLoadBack
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -25,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 # A reload that finds every transfer slot taken retries this long, then gives up.
 # Arbitrary; a host-to-device copy of a 30k-token prefix takes 0.07-0.23 s.
-RETRY_S = 0.2
+RETRY_S = 0.5
 
 RESIDENT = "resident"
 LOADED = "loaded"
@@ -37,6 +41,12 @@ NO_SLOT = "no_slot"
 class PendingReload(msgspec.Struct, frozen=True):
     req: Req
     give_up_at: float  # perf_counter seconds
+
+
+class CopyInFlight(msgspec.Struct, frozen=True):
+    node: Any  # deepest tree node of the copied path
+    first_token: int  # the copy covers the path's tokens from this offset on
+    producer: int  # the transfer's index in the cache controller's layer counter
 
 
 class ReloadResult(msgspec.Struct, frozen=True):
@@ -63,6 +73,16 @@ def tokens_owed(req: Req, *, max_new_tokens_cap: int, new_token_ratio: float) ->
     return pending_input + int(output * ratio)
 
 
+def shared_tokens(a: list[tuple[Any, int, int]], b: list[tuple[Any, int, int]]) -> int:
+    """Length of the common prefix of two root-to-node paths of (node, start, end)."""
+    shared = 0
+    for (node_a, _, end_a), (node_b, _, _) in zip(a, b):
+        if node_a != node_b:
+            break
+        shared = end_a
+    return shared
+
+
 def reload_quota(
     *, free_tokens: int, evictable_tokens: int, reserved_tokens: int
 ) -> int:
@@ -71,12 +91,13 @@ def reload_quota(
 
 
 class PrefixReload:
-    """Serves reload_only requests between two batches."""
+    """Starts the copies no batch waits for and keeps their readers in the queue."""
 
     def __init__(
         self,
         *,
         enabled: bool,
+        defers: bool = False,
         tree_cache: Optional[UnifiedRadixCache],
         allocator: Optional[BaseTokenToKVPoolAllocator],
         linger: Optional[PrefixLinger],
@@ -84,12 +105,14 @@ class PrefixReload:
         clock: Callable[[], float] = time.perf_counter,
     ):
         self.enabled = enabled
+        self.defers = defers
         self._tree_cache = tree_cache
         self._allocator = allocator
         self._linger = linger
         self._max_new_tokens_cap = max_new_tokens_cap
         self._clock = clock
         self._pending: list[PendingReload] = []
+        self._in_flight: list[CopyInFlight] = []
 
     def arm(self, req: Req, *, reload_only: Optional[bool]) -> None:
         req.reload_only = self.enabled and bool(reload_only)
@@ -137,7 +160,7 @@ class PrefixReload:
         loaded_tokens = 0
         if host_tokens <= 0:
             outcome = RESIDENT if device_tokens > 0 else MISS
-        elif not cache.has_free_load_back_slot():
+        elif not self._has_transfer_slot():
             if self._clock() < pending.give_up_at:
                 return None
             outcome = NO_SLOT
@@ -158,9 +181,9 @@ class PrefixReload:
                 loaded_tokens, req.last_node = loaded
             outcome = LOADED if loaded_tokens > 0 else NO_ROOM
             if loaded_tokens > 0:
-                # No batch consumes this transfer; consumer_index makes the
-                # next prefill batch wait for it.
-                cache.ready_to_load_host_cache()
+                self._start_copies(
+                    [(req.last_node, device_tokens)],
+                )
         held_tokens = device_tokens + loaded_tokens
         held_s = req.linger_s if held_tokens > 0 else 0.0
         if held_s > 0:
@@ -179,18 +202,58 @@ class PrefixReload:
             held_s=held_s,
         )
 
-    def consumer_index(self, *, own: int) -> int:
-        """The transfer a new prefill batch waits for: its own, else one still in flight.
+    def _has_transfer_slot(self) -> bool:
+        controller = self._tree_cache.cache_controller
+        # Without --defer-load-back prefill batches start transfers of their own,
+        # two at a time with overlap scheduling; their events must stay free.
+        kept_for_batches = 0 if self.defers else 2
+        return (
+            len(controller.ack_load_queue)
+            < controller.layer_done_counter.num_counters - kept_for_batches
+        )
 
-        Transfers share one stream, so waiting for the latest covers the earlier ones.
-        """
-        if own >= 0 or not self.enabled:
-            return own
-        latest = self._tree_cache.cache_controller.layer_done_counter.producer_index
-        if latest < 0 or self._tree_cache.is_load_back_event_done(latest):
-            return own
-        return latest
+    def _start_copies(self, paths: list[tuple[Any, int]]) -> None:
+        """Start the queued load-backs of (deepest node, first copied token) now."""
+        producer = self._tree_cache.ready_to_load_host_cache()
+        self._in_flight = self._in_flight + [
+            CopyInFlight(node=node, first_token=first_token, producer=producer)
+            for node, first_token in paths
+        ]
+
+    def start_deferred(self, deferred: list[DeferredLoadBack]) -> None:
+        """Start the load-backs an admission pass queued without admitting their requests."""
+        if not deferred:
+            return
+        self._start_copies([(d.node, d.first_token) for d in deferred])
+        for d in deferred:
+            logger.info(
+                "deferred_load_back %s",
+                msgspec.json.encode(
+                    {
+                        "rid": d.rid,
+                        "device_tokens": d.first_token,
+                        "loaded_tokens": d.num_tokens,
+                    }
+                ).decode(),
+            )
+
+    def waits_for_copy(self, req: Req) -> bool:
+        """Whether req's matched prefix has tokens of a copy that has not landed."""
+        if not self._in_flight:
+            return False
+        cache = self._tree_cache
+        self._in_flight = [
+            c for c in self._in_flight if not cache.is_load_back_event_done(c.producer)
+        ]
+        if not self._in_flight:
+            return False
+        path = cache.path_spans(req.last_node)
+        return any(
+            shared_tokens(path, cache.path_spans(c.node)) > c.first_token
+            for c in self._in_flight
+        )
 
     def forget(self) -> None:
         """Drop the pending requests; the tree they would match is being reset."""
         self._pending = []
+        self._in_flight = []

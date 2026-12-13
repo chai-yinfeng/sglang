@@ -41,8 +41,9 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Union
 
+import msgspec
 import torch
 
 from sglang.srt.dllm.config import DllmConfig
@@ -565,6 +566,15 @@ class SchedulePolicy:
             logger.info(f"waiting_keys_after={waiting_keys_after}")
 
 
+class DeferredLoadBack(msgspec.Struct, frozen=True):
+    """A load-back queued for a request that is admitted only after it lands."""
+
+    rid: str
+    node: Any  # deepest tree node of the loaded path
+    first_token: int  # the load covers the path's tokens from this offset on
+    num_tokens: int
+
+
 class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
     NO_TOKEN = auto()  # No token left
@@ -620,8 +630,13 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
+        defer_load_back: bool = False,
     ):
         self.page_size = page_size
+        # --defer-load-back: load-backs queued this pass whose request stays in
+        # the waiting queue; the scheduler starts their copies after the pass.
+        self.defer_load_back = defer_load_back
+        self.deferred_load_backs: list[DeferredLoadBack] = []
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
         # that grid costs the request every later donation, so keep it there.
         # Without DCP the prefix-relative depth rule already donates, and
@@ -1464,7 +1479,13 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
+            defers_load_back = (
+                self.defer_load_back and self.kv_shard_scratch_spec is None
+            )
             if req.needs_host_load_back():
+                if defers_load_back and not self.tree_cache.has_free_load_back_slot():
+                    # Every transfer event is in flight; try again next round.
+                    return self.budget_state()
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
@@ -1520,6 +1541,16 @@ class PrefillAdder:
                     )
                 if loaded is None:
                     return AddReqResult.OTHER
+                if defers_load_back and loaded[0] > 0:
+                    self.deferred_load_backs.append(
+                        DeferredLoadBack(
+                            rid=req.rid,
+                            node=loaded[1],
+                            first_token=req.prefix_len,
+                            num_tokens=loaded[0],
+                        )
+                    )
+                    return self.budget_state()
                 req.host_loaded_length, req.last_node = loaded
                 if 0 < req.host_loaded_length < promised_host_hit:
                     raise RuntimeError(

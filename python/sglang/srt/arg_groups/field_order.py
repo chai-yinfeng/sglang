@@ -57,6 +57,7 @@ POSITIONAL_FIELD_ORDER = (
     "deadline_spare_settle_ms",
     "prefix_linger_max_ms",
     "enable_prefix_reload",
+    "defer_load_back",
     "trace_prefix_residency",
     "retraction_policy",
     "schedule_conservativeness",

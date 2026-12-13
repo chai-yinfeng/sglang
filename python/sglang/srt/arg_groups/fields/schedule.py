@@ -147,6 +147,10 @@ class Schedule(msgspec.Struct):
         bool,
         "Serve the request field `reload_only`: the prompt's cached prefix is loaded back from the host tier to the device outside any batch, so running requests keep decoding during the copy, and held there for the request's `linger_ms`. No tokens are generated. Without this flag such a request runs as an ordinary one.",
     ] = False
+    defer_load_back: A[
+        bool,
+        "A request whose cached prefix is on the host tier is not admitted in the round that starts its load-back: the copy runs on the transfer stream while other batches run, and the request is admitted once it has landed. Without this flag the request's own prefill batch waits for the copy, and every running request with it.",
+    ] = False
     trace_prefix_residency: A[
         bool,
         "Log one `prefix_residency` line per request admitted for prefill: how much of its cached prefix was on the device when it arrived and when it was admitted, what was loaded back from the host tier, and what kept it waiting.",
