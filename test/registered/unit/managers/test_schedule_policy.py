@@ -14,6 +14,7 @@ from sglang.srt.managers.prefix_reload import (
     tokens_owed,
 )
 from sglang.srt.managers.prefix_residency import AdmittedPrefix, PrefixResidencyTrace
+from sglang.srt.managers.priority_reserve import PriorityReserve
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
     holds_for_spare_capacity,
@@ -513,6 +514,52 @@ class TestPrefixReload(CustomTestCase):
         self.reload.arm(rejected, reload_only=True)
         rejected.to_finish = FINISH_ABORT("too long")
         self.assertFalse(self.reload.takes(rejected))
+
+
+class TestPriorityReserve(CustomTestCase):
+    def make_req(self, rid, *, priority, input_tokens, prefix_len, max_new_tokens):
+        req = _make_req(rid, "a", list(range(input_tokens)), priority=priority)
+        req.full_untruncated_fill_ids = list(range(input_tokens))
+        req.prefix_len = prefix_len
+        req.sampling_params.max_new_tokens = max_new_tokens
+        return req
+
+    def test_lower_class_leaves_the_reserve_and_the_class_above_uses_it(self):
+        reserve = PriorityReserve(
+            reserve_tokens=1000, boundary=100, priority_sign=-1, max_new_tokens_cap=4096
+        )
+        # 500 input tokens off the device and 100 of output: 600 tokens.
+        provisional = self.make_req(
+            "p", priority=0, input_tokens=800, prefix_len=300, max_new_tokens=100
+        )
+        committed = self.make_req(
+            "c", priority=100, input_tokens=800, prefix_len=300, max_new_tokens=100
+        )
+        self.assertFalse(
+            reserve.holds(provisional, remaining_tokens=1600, engine_idle=False)
+        )
+        self.assertTrue(
+            reserve.holds(provisional, remaining_tokens=1599, engine_idle=False)
+        )
+        self.assertFalse(
+            reserve.holds(provisional, remaining_tokens=1599, engine_idle=True)
+        )
+        self.assertFalse(
+            reserve.holds(committed, remaining_tokens=600, engine_idle=False)
+        )
+
+    def test_low_values_first_reverses_the_classes(self):
+        reserve = PriorityReserve(
+            reserve_tokens=1000, boundary=0, priority_sign=1, max_new_tokens_cap=4096
+        )
+        behind = self.make_req(
+            "b", priority=5, input_tokens=100, prefix_len=0, max_new_tokens=10
+        )
+        front = self.make_req(
+            "f", priority=0, input_tokens=100, prefix_len=0, max_new_tokens=10
+        )
+        self.assertTrue(reserve.holds(behind, remaining_tokens=500, engine_idle=False))
+        self.assertFalse(reserve.holds(front, remaining_tokens=500, engine_idle=False))
 
 
 class TestPrefixResidency(CustomTestCase):

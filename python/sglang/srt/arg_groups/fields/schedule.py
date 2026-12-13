@@ -151,6 +151,14 @@ class Schedule(msgspec.Struct):
         bool,
         "A request whose cached prefix is on the host tier is not admitted in the round that starts its load-back: the copy runs on the transfer stream while other batches run, and the request is admitted once it has landed. Without this flag the request's own prefill batch waits for the copy, and every running request with it.",
     ] = False
+    priority_reserve_tokens: A[
+        int,
+        "With --enable-priority-scheduling: a request ranked below --priority-reserve-class is admitted for prefill only if this many KV pool tokens stay free or evictable after it, so a request of the class above finds room when it arrives. 0 disables.",
+    ] = 0
+    priority_reserve_class: A[
+        Optional[int],
+        "The priority value from which a request may use the room kept by --priority-reserve-tokens; requests ranked below it leave that room alone.",
+    ] = None
     trace_prefix_residency: A[
         bool,
         "Log one `prefix_residency` line per request admitted for prefill: how much of its cached prefix was on the device when it arrived and when it was admitted, what was loaded back from the host tier, and what kept it waiting.",

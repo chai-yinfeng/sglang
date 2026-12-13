@@ -239,6 +239,7 @@ from sglang.srt.managers.prefill_delayer import (
 from sglang.srt.managers.prefix_linger import PrefixLinger
 from sglang.srt.managers.prefix_reload import PrefixReload
 from sglang.srt.managers.prefix_residency import PrefixResidencyTrace
+from sglang.srt.managers.priority_reserve import PriorityReserve
 from sglang.srt.managers.request_deadline import (
     arm_deadline,
     holds_for_spare_capacity,
@@ -575,6 +576,9 @@ class Scheduler(
     prefix_reload = PrefixReload(
         enabled=False, tree_cache=None, allocator=None, linger=None
     )
+    priority_reserve = PriorityReserve(
+        reserve_tokens=0, boundary=None, priority_sign=-1, max_new_tokens_cap=0
+    )
     # Joint checkpoint P3: exclusive admit-first prefill steps allowed in a
     # row before one normal admission round (see _jc_admit_first_exclusive).
     JC_ADMIT_FIRST_MAX_CONSECUTIVE: int = 4
@@ -853,6 +857,7 @@ class Scheduler(
         self.init_prefix_residency_trace()
         self.init_prefix_linger()
         self.init_prefix_reload()
+        self.init_priority_reserve()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1717,6 +1722,19 @@ class Scheduler(
             tree_cache=self.tree_cache,
             allocator=self.token_to_kv_pool_allocator,
             linger=self.prefix_linger,
+            max_new_tokens_cap=CLIP_MAX_NEW_TOKENS,
+        )
+
+    def init_priority_reserve(self):
+        """Create the gate that keeps pool room for the higher priority class (--priority-reserve-tokens)."""
+        self.priority_reserve = PriorityReserve(
+            reserve_tokens=(
+                get_schedule().priority_reserve_tokens
+                if self.enable_priority_scheduling
+                else 0
+            ),
+            boundary=get_schedule().priority_reserve_class,
+            priority_sign=self.policy.priority_sign,
             max_new_tokens_cap=CLIP_MAX_NEW_TOKENS,
         )
 
@@ -4634,6 +4652,13 @@ class Scheduler(
             req.init_next_round_input(self.tree_cache)
             if self.prefix_reload.waits_for_copy(req):
                 self.prefix_residency_trace.on_passed_over(req, reason="RELOAD")
+                continue
+            if self.priority_reserve.holds(
+                req,
+                remaining_tokens=adder.rem_total_tokens,
+                engine_idle=running_batch.is_empty() and not adder.can_run_list,
+            ):
+                self.prefix_residency_trace.on_passed_over(req, reason="RESERVE")
                 continue
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
