@@ -8,7 +8,9 @@ import msgspec
 from sglang.srt.managers.io_struct import DeadlineParams
 from sglang.srt.managers.prefix_linger import PrefixLinger, linger_seconds
 from sglang.srt.managers.prefix_reload import (
+    LoadBackDeferral,
     PrefixReload,
+    outranked,
     reload_quota,
     shared_tokens,
     tokens_owed,
@@ -377,10 +379,10 @@ class TestPrefixReload(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def make_reload(self, cache, *, enabled=True, defers=False):
+    def make_reload(self, cache, *, enabled=True, defers=False, boundary=None):
         return PrefixReload(
             enabled=enabled,
-            defers=defers,
+            deferral=LoadBackDeferral(enabled=defers, boundary=boundary),
             tree_cache=cache,
             allocator=_StubAllocator(),
             linger=self.linger,
@@ -463,6 +465,35 @@ class TestPrefixReload(CustomTestCase):
             deferring.run_pending(running_reqs=[], new_token_ratio=0.5), [req]
         )
         self.assertEqual(req.cached_tokens, 800)
+
+    def test_with_a_class_boundary_batches_keep_their_transfer_events(self):
+        """Some load-backs still run inside their batch, so a reload leaves two events free."""
+        self.cache.cache_controller.ack_load_queue = ["copy"]
+        mixed = self.make_reload(self.cache, defers=True, boundary=100)
+        self.submit("r", device=0, host=800, reload=mixed)
+        self.assertEqual(mixed.run_pending(running_reqs=[], new_token_ratio=0.5), [])
+        self.assertTrue(mixed.has_pending())
+
+    def test_outranked_by_a_request_of_the_same_or_a_higher_priority(self):
+        # Higher values are scheduled first.
+        self.assertTrue(outranked(priority=0, other_priorities=[100], priority_sign=-1))
+        self.assertTrue(
+            outranked(priority=100, other_priorities=[0, 100], priority_sign=-1)
+        )
+        self.assertFalse(
+            outranked(priority=100, other_priorities=[0, 0], priority_sign=-1)
+        )
+        self.assertFalse(outranked(priority=0, other_priorities=[], priority_sign=-1))
+        # Lower values are scheduled first.
+        self.assertTrue(outranked(priority=5, other_priorities=[1], priority_sign=1))
+        self.assertFalse(outranked(priority=1, other_priorities=[5], priority_sign=1))
+        # Without a priority on either side the two count as equal.
+        self.assertTrue(
+            outranked(priority=None, other_priorities=[0], priority_sign=-1)
+        )
+        self.assertTrue(
+            outranked(priority=100, other_priorities=[None], priority_sign=-1)
+        )
 
     def queued_req(self, rid, *, last_node):
         req = _make_req(rid, "a", [1, 2, 3], priority=0)

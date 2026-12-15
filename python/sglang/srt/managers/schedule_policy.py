@@ -4,6 +4,7 @@ import logging
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
+from sglang.srt.managers.prefix_reload import LoadBackDeferral
 from sglang.srt.managers.request_deadline import sort_by_priority_and_need
 from sglang.srt.runtime_context import (
     get_context,
@@ -630,12 +631,12 @@ class PrefillAdder:
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
-        defer_load_back: bool = False,
+        load_back_deferral: LoadBackDeferral = LoadBackDeferral(),
     ):
         self.page_size = page_size
         # --defer-load-back: load-backs queued this pass whose request stays in
         # the waiting queue; the scheduler starts their copies after the pass.
-        self.defer_load_back = defer_load_back
+        self.load_back_deferral = load_back_deferral
         self.deferred_load_backs: list[DeferredLoadBack] = []
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
         # that grid costs the request every later donation, so keep it there.
@@ -793,6 +794,11 @@ class PrefillAdder:
             if dllm_config.requires_separate_context_encoding
             else max_running_reqs * self.dllm_block_size
         )
+
+    def _reqs_sharing_the_step(self) -> list[Req]:
+        """The requests a load-back inside this pass's batch would keep waiting."""
+        running = self.running_batch.reqs if self.running_batch is not None else []
+        return running + self.can_run_list
 
     def defers(self, req: Req) -> bool:
         """Whether this pass queued req's load-back and left req in the waiting queue."""
@@ -1483,15 +1489,20 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            defers_load_back = (
-                self.defer_load_back and self.kv_shard_scratch_spec is None
-            )
             if req.needs_host_load_back():
-                if defers_load_back and (
-                    self.defers(req) or not self.tree_cache.has_free_load_back_slot()
+                if self.defers(req):
+                    # Its copy is already queued (a retry in the same round).
+                    return self.budget_state()
+                defers_load_back = (
+                    self.kv_shard_scratch_spec is None
+                    and self.load_back_deferral.applies(
+                        req, others=self._reqs_sharing_the_step()
+                    )
+                )
+                if defers_load_back and not self.tree_cache.has_free_load_back_slot(
+                    kept_free=self.load_back_deferral.events_kept_for_batches
                 ):
-                    # Its copy is already queued (a retry in the same round), or
-                    # every transfer event is in flight: try again next round.
+                    # Every transfer event it may use is in flight: try again next round.
                     return self.budget_state()
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.

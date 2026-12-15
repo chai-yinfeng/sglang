@@ -3,7 +3,8 @@
 --enable-prefix-reload serves the request field reload_only: the prompt's prefix is
 loaded back between two batches and held for the request's linger_ms.
 --defer-load-back does the same for an ordinary request: the round that starts its
-load-back does not admit it. Either way the copy runs on the transfer stream while
+load-back does not admit it (--defer-load-back-class: a request of that class or
+above only while a request at least as urgent would wait for the copy). Either way the copy runs on the transfer stream while
 other batches run, and a request that reads the copied tokens waits in the queue.
 """
 
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
 
+from sglang.srt.managers.priority_reserve import ranks_below
 from sglang.srt.managers.schedule_batch import FINISH_LENGTH
 from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
 
@@ -83,6 +85,54 @@ def shared_tokens(a: list[tuple[Any, int, int]], b: list[tuple[Any, int, int]]) 
     return shared
 
 
+def outranked(
+    *,
+    priority: Optional[int],
+    other_priorities: list[Optional[int]],
+    priority_sign: int,
+) -> bool:
+    """Whether one of the others is at least as urgent as priority.
+
+    priority_sign is -1 when higher values are scheduled first. A request
+    without a priority counts as equal to any other.
+    """
+    return any(
+        priority is None or other is None or (other - priority) * priority_sign <= 0
+        for other in other_priorities
+    )
+
+
+class LoadBackDeferral(msgspec.Struct, frozen=True):
+    """Which host-tier load-backs --defer-load-back takes out of their batch."""
+
+    enabled: bool = False
+    # --defer-load-back-class; None defers every load-back.
+    boundary: Optional[int] = None
+    priority_sign: int = -1
+
+    @property
+    def events_kept_for_batches(self) -> int:
+        # With a class boundary some prefill batches start transfers of their own,
+        # two at a time with overlap scheduling; their events must stay free.
+        return 0 if self.boundary is None else 2
+
+    def applies(self, req: Req, *, others: list[Req]) -> bool:
+        """Whether req's load-back runs out of band, given the requests that would wait for it."""
+        if not self.enabled:
+            return False
+        if self.boundary is None:
+            return True
+        return ranks_below(
+            priority=req.priority,
+            boundary=self.boundary,
+            priority_sign=self.priority_sign,
+        ) or outranked(
+            priority=req.priority,
+            other_priorities=[r.priority for r in others],
+            priority_sign=self.priority_sign,
+        )
+
+
 def reload_quota(
     *, free_tokens: int, evictable_tokens: int, reserved_tokens: int
 ) -> int:
@@ -97,7 +147,7 @@ class PrefixReload:
         self,
         *,
         enabled: bool,
-        defers: bool = False,
+        deferral: LoadBackDeferral = LoadBackDeferral(),
         tree_cache: Optional[UnifiedRadixCache],
         allocator: Optional[BaseTokenToKVPoolAllocator],
         linger: Optional[PrefixLinger],
@@ -105,7 +155,7 @@ class PrefixReload:
         clock: Callable[[], float] = time.perf_counter,
     ):
         self.enabled = enabled
-        self.defers = defers
+        self.deferral = deferral
         self._tree_cache = tree_cache
         self._allocator = allocator
         self._linger = linger
@@ -206,7 +256,9 @@ class PrefixReload:
         controller = self._tree_cache.cache_controller
         # Without --defer-load-back prefill batches start transfers of their own,
         # two at a time with overlap scheduling; their events must stay free.
-        kept_for_batches = 0 if self.defers else 2
+        kept_for_batches = (
+            self.deferral.events_kept_for_batches if self.deferral.enabled else 2
+        )
         return (
             len(controller.ack_load_queue)
             < controller.layer_done_counter.num_counters - kept_for_batches

@@ -151,6 +151,10 @@ class Schedule(msgspec.Struct):
         bool,
         "A request whose cached prefix is on the host tier is not admitted in the round that starts its load-back: the copy runs on the transfer stream while other batches run, and the request is admitted once it has landed. Without this flag the request's own prefill batch waits for the copy, and every running request with it.",
     ] = False
+    defer_load_back_class: A[
+        Optional[int],
+        "With --defer-load-back and --enable-priority-scheduling: the priority value from which a request is urgent. A request ranked below it always has its load-back taken out of the batch. A request at or above it does so only while a request of the same or a higher priority is running or admitted in the same round; otherwise its own batch waits for the copy, as without --defer-load-back, so it does not wait an extra round for less urgent work. Unset: every load-back is taken out of its batch.",
+    ] = None
     priority_reserve_tokens: A[
         int,
         "With --enable-priority-scheduling: a request ranked below --priority-reserve-class is admitted for prefill only if this many KV pool tokens stay free or evictable after it, so a request of the class above finds room when it arrives. 0 disables.",

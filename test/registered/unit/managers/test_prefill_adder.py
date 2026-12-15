@@ -10,6 +10,7 @@ from sglang.srt.disaggregation.prefill import (
     max_bootstrap_input_len,
 )
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.prefix_reload import LoadBackDeferral
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
@@ -289,13 +290,11 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.has_free_load_back_slot.return_value = True
         self.mock_token_allocator.available_size.return_value = 32768
         adder = self.create_adder(
-            self.create_running_batch(), page_size=256, defer_load_back=True
+            self.create_running_batch(),
+            page_size=256,
+            load_back_deferral=LoadBackDeferral(enabled=True),
         )
-        req = self.create_shared_req("host-hit")
-        req.full_untruncated_fill_ids = list(range(1024))
-        req.host_hit_length = 768
-        req.best_match_node = req.last_node
-        req.needs_host_load_back.return_value = True
+        req = self.create_host_hit_req("host-hit", priority=0)
         # The first call starts the copy; the tree refuses a second one.
         self.mock_tree_cache.init_load_back.side_effect = [
             (768, req.last_node),
@@ -306,6 +305,72 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.init_load_back.assert_called_once()
         self.assertTrue(adder.defers(req))
         self.assertEqual(adder.can_run_list, [])
+
+    def create_host_hit_req(self, rid, *, priority):
+        req = self.create_shared_req(rid)
+        req.priority = priority
+        req.full_untruncated_fill_ids = list(range(1024))
+        req.host_hit_length = 768
+        req.best_match_node = req.last_node
+        req.needs_host_load_back.return_value = True
+        return req
+
+    def add_host_hit_with_class_boundary(self, *, priority, running_priorities):
+        """Whether the request's load-back was taken out of its batch; class 100 is urgent."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.has_free_load_back_slot.return_value = True
+        self.mock_token_allocator.available_size.return_value = 32768
+        running = [
+            self.create_mock_req(f"running-{i}", priority=p, max_new_tokens=4)
+            for i, p in enumerate(running_priorities)
+        ]
+        adder = self.create_adder(
+            self.create_running_batch(running),
+            page_size=256,
+            load_back_deferral=LoadBackDeferral(
+                enabled=True, boundary=100, priority_sign=-1
+            ),
+        )
+        req = self.create_host_hit_req("host-hit", priority=priority)
+        self.mock_tree_cache.init_load_back.return_value = (768, req.last_node)
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.mock_tree_cache.init_load_back.assert_called_once()
+        return adder.defers(req)
+
+    def test_load_back_of_a_request_below_the_class_never_stalls_an_urgent_one(self):
+        self.assertTrue(
+            self.add_host_hit_with_class_boundary(priority=0, running_priorities=[100])
+        )
+
+    def test_load_back_of_a_request_below_the_class_is_deferred_on_an_idle_engine(
+        self,
+    ):
+        """An urgent request that arrives during the copy must not find a batch waiting for it."""
+        self.assertTrue(
+            self.add_host_hit_with_class_boundary(priority=0, running_priorities=[])
+        )
+
+    def test_urgent_load_back_is_deferred_while_another_urgent_request_runs(self):
+        self.assertTrue(
+            self.add_host_hit_with_class_boundary(
+                priority=100, running_priorities=[0, 100]
+            )
+        )
+
+    def test_urgent_load_back_stays_in_its_batch_when_only_less_urgent_requests_run(
+        self,
+    ):
+        self.assertFalse(
+            self.add_host_hit_with_class_boundary(
+                priority=100, running_priorities=[0, 0]
+            )
+        )
+
+    def test_urgent_load_back_stays_in_its_batch_on_an_idle_engine(self):
+        self.assertFalse(
+            self.add_host_hit_with_class_boundary(priority=100, running_priorities=[])
+        )
 
     def test_shortest_prefill_preserves_memory_admission(self):
         adder = self.create_shortest_prefill_adder()

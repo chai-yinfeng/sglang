@@ -58,6 +58,7 @@ POSITIONAL_FIELD_ORDER = (
     "prefix_linger_max_ms",
     "enable_prefix_reload",
     "defer_load_back",
+    "defer_load_back_class",
     "priority_reserve_tokens",
     "priority_reserve_class",
     "trace_prefix_residency",

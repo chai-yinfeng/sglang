@@ -3761,10 +3761,10 @@ class UnifiedRadixCache(BasePrefixCache):
         ].finish_event
         return finish_event.query()
 
-    def has_free_load_back_slot(self) -> bool:
+    def has_free_load_back_slot(self, *, kept_free: int = 0) -> bool:
         """Acks are reaped in lockstep, so every rank agrees on this."""
         cc = self.cache_controller
-        return len(cc.ack_load_queue) < cc.layer_done_counter.num_counters
+        return len(cc.ack_load_queue) < cc.layer_done_counter.num_counters - kept_free
 
     # ---- Query / Inspection APIs ----
     # These APIs exist for compatibility with other RadixTree implementations.

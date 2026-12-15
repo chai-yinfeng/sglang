@@ -237,7 +237,7 @@ from sglang.srt.managers.prefill_delayer import (
     RecentPrefillBatchSizeTracker,
 )
 from sglang.srt.managers.prefix_linger import PrefixLinger
-from sglang.srt.managers.prefix_reload import PrefixReload
+from sglang.srt.managers.prefix_reload import LoadBackDeferral, PrefixReload
 from sglang.srt.managers.prefix_residency import PrefixResidencyTrace
 from sglang.srt.managers.priority_reserve import PriorityReserve
 from sglang.srt.managers.request_deadline import (
@@ -1718,7 +1718,15 @@ class Scheduler(
         )
         self.prefix_reload = PrefixReload(
             enabled=get_schedule().enable_prefix_reload and supported,
-            defers=get_schedule().defer_load_back and supported,
+            deferral=LoadBackDeferral(
+                enabled=get_schedule().defer_load_back and supported,
+                boundary=(
+                    get_schedule().defer_load_back_class
+                    if self.enable_priority_scheduling
+                    else None
+                ),
+                priority_sign=self.policy.priority_sign,
+            ),
             tree_cache=self.tree_cache,
             allocator=self.token_to_kv_pool_allocator,
             linger=self.prefix_linger,
@@ -4534,7 +4542,7 @@ class Scheduler(
             dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
-            defer_load_back=self.prefix_reload.defers,
+            load_back_deferral=self.prefix_reload.deferral,
         )
 
         # The chunked request sits out an exclusive step (_jc_admit_first_exclusive,
