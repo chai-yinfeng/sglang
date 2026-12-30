@@ -263,26 +263,26 @@ def hybrid_config_error(
     int8_checkpoint: bool,
     replayssm: bool,
 ) -> Optional[str]:
-    """Why --enable-joint-checkpoint cannot run on this hybrid configuration."""
+    """Why --enable-kv-operations cannot run on this hybrid configuration."""
     if not extra_buffer:
         return (
-            "--enable-joint-checkpoint on a hybrid linear-attention model needs "
+            "--enable-kv-operations on a hybrid linear-attention model needs "
             "--mamba-radix-cache-strategy extra_buffer: without the extra buffer "
             "a running request has no saved recurrent state to pin or truncate to"
         )
     if lazy:
         return (
-            "--enable-joint-checkpoint does not support "
+            "--enable-kv-operations does not support "
             "--mamba-radix-cache-strategy extra_buffer_lazy; use extra_buffer"
         )
     if int8_checkpoint:
         return (
-            "--enable-joint-checkpoint on a hybrid model does not support "
+            "--enable-kv-operations on a hybrid model does not support "
             "--enable-int8-mamba-checkpoint"
         )
     if replayssm:
         return (
-            "--enable-joint-checkpoint on a hybrid model does not support "
+            "--enable-kv-operations on a hybrid model does not support "
             "--enable-linear-replayssm"
         )
     return None

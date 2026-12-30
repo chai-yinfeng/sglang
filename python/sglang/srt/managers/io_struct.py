@@ -157,7 +157,7 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
 
 
 class TruncateParams(msgspec.Struct, kw_only=True, array_like=True):
-    """Joint checkpoint P3 (--enable-joint-checkpoint): continue request
+    """Joint checkpoint P3 (--enable-kv-operations): continue request
     ``rid`` from absolute position ``pos`` (an index into its
     ``input_ids + output_ids``). The carrying request's ``input_ids`` are its
     whole input: that request's first ``pos`` tokens, then the appended ones.
@@ -174,7 +174,7 @@ class TruncateParams(msgspec.Struct, kw_only=True, array_like=True):
 
 
 class PinOnFinishParams(msgspec.Struct, kw_only=True, array_like=True):
-    """Joint checkpoint pin-on-finish (--enable-joint-checkpoint): when the
+    """Joint checkpoint pin-on-finish (--enable-kv-operations): when the
     carrying request finishes with its KV written to the radix tree (stop,
     length, or a plain abort; not a discard or a truncate cut), the scheduler
     holds that KV in the same step, as /pin_request on its rid would: same
@@ -423,7 +423,7 @@ class GenerateReqInput:
         Union[List[Optional[Union[Dict, KvHintsEnvelope]]], Dict, KvHintsEnvelope]
     ] = None
 
-    # Joint checkpoint truncate (--enable-joint-checkpoint), single requests
+    # Joint checkpoint truncate (--enable-kv-operations), single requests
     # only: {"rid": <request to cut>, "pos": <absolute position>}. input_ids
     # must be that request's first ``pos`` tokens followed by the appended
     # ones. See io_struct.TruncateParams.
@@ -2466,7 +2466,7 @@ class AbortReq(BaseReq, kw_only=True):
     finished_reason: Optional[FinishReasonDict] = None
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
-    # Joint checkpoint (--enable-joint-checkpoint): release the request's KV
+    # Joint checkpoint (--enable-kv-operations): release the request's KV
     # without inserting it into the radix tree.
     discard: bool = False
 

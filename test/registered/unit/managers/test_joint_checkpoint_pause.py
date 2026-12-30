@@ -348,7 +348,7 @@ class TestJointCheckpointPause(CustomTestCase):
             s.watermark_request(WatermarkReqInput(rid="a", watermark=1)),
         ):
             self.assertFalse(out.success)
-            self.assertIn("--enable-joint-checkpoint", out.message)
+            self.assertIn("--enable-kv-operations", out.message)
         self.assertIsNone(a.jc_pause_reason)
 
     def test_control_messages_rejected_with_speculative_decoding(self):

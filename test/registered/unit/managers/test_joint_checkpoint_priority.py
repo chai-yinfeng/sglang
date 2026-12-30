@@ -80,7 +80,7 @@ class TestJointCheckpointPriority(CustomTestCase):
         s = self.make_scheduler(waiting=[req], enable=False)
         out = self.set_priority(s, "a", 5)
         self.assertFalse(out.success)
-        self.assertIn("--enable-joint-checkpoint", out.message)
+        self.assertIn("--enable-kv-operations", out.message)
         self.assertEqual(req.priority, 0)
 
     def test_refused_without_priority_scheduling(self):

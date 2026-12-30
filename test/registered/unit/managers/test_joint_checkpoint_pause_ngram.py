@@ -403,7 +403,7 @@ class TestJointCheckpointPauseNgram(CustomTestCase):
         s.enable_joint_checkpoint = False
         out = s.pause_request(PauseReqInput(rid="a"))
         self.assertFalse(out.success)
-        self.assertIn("--enable-joint-checkpoint", out.message)
+        self.assertIn("--enable-kv-operations", out.message)
 
     # ------------------------------------------------------------ timeout
 

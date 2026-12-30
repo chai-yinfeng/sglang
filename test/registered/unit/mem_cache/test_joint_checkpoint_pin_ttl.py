@@ -429,11 +429,11 @@ class TestJointCheckpointPinTTL(CustomTestCase):
         self.add_req("a", 100)
         out = self.pin(s, "a", 5)
         self.assertFalse(out.success)
-        self.assertEqual(out.message, "--enable-joint-checkpoint is not set")
+        self.assertEqual(out.message, "--enable-kv-operations is not set")
         self.assertIsNone(out.expires_in_s)
         out = s.unpin_request(UnpinReqInput(rid="a"))
         self.assertFalse(out.success)
-        self.assertEqual(out.message, "--enable-joint-checkpoint is not set")
+        self.assertEqual(out.message, "--enable-kv-operations is not set")
         self.assertEqual(s.pin_table, {})
         # flush_cache leaves the table alone without the flag (as before).
         s.pin_table = {"x": "sentinel"}

@@ -93,23 +93,27 @@ class Memory(msgspec.Struct):
     ] = None
     enable_joint_checkpoint: A[
         bool,
-        "Enable the joint-checkpoint control primitives on the radix cache: /pin_request and /unpin_request hold a running request's KV prefix in the tree independent of the request's lifetime, /abort_request accepts discard=true to release a request's KV without inserting it into the tree, and a /generate carrying truncate={rid, pos} cuts request rid at absolute position pos, keeping its KV prefix in the tree, and continues from there ahead of the waiting queue; a /generate carrying jc_pin_on_finish={} (or {\"ttl_s\": s}) takes that hold itself when the request finishes into the tree.",
+        Arg(
+            help="Enable the engine-side KV operations on the radix cache, which a client that manages KV itself calls (formerly --enable-joint-checkpoint, still accepted; a joint checkpoint is kept by the client and does not need this switch): /pin_request and /unpin_request hold a running request's KV prefix in the tree independent of the request's lifetime, /abort_request accepts discard=true to release a request's KV without inserting it into the tree, and a /generate carrying truncate={rid, pos} cuts request rid at absolute position pos, keeping its KV prefix in the tree, and continues from there ahead of the waiting queue; a /generate carrying jc_pin_on_finish={} (or {\"ttl_s\": s}) takes that hold itself when the request finishes into the tree.",
+            cli_name="--enable-kv-operations",
+            aliases=["--enable-joint-checkpoint"],
+        ),
     ] = False
     jc_pause_timeout_s: A[
         float,
-        "Joint checkpoint: a request paused by /pause_request or by its lookahead budget for longer than this many seconds is aborted (finish_reason abort, pause timeout). Only used with --enable-joint-checkpoint.",
+        "Joint checkpoint: a request paused by /pause_request or by its lookahead budget for longer than this many seconds is aborted (finish_reason abort, pause timeout). Only used with --enable-kv-operations.",
     ] = 300.0
     jc_pin_ttl_s: A[
         float,
-        "Joint checkpoint: a /pin_request hold is released this many seconds after it was taken (or last renewed by pinning the same rid again), unless the request sets its own ttl_s. Must be in (0, --jc-pin-max-ttl-s]. Only used with --enable-joint-checkpoint.",
+        "Joint checkpoint: a /pin_request hold is released this many seconds after it was taken (or last renewed by pinning the same rid again), unless the request sets its own ttl_s. Must be in (0, --jc-pin-max-ttl-s]. Only used with --enable-kv-operations.",
     ] = 600.0
     jc_pin_max_ttl_s: A[
         float,
-        "Joint checkpoint: the longest TTL a pin may have; a /pin_request or jc_pin_on_finish ttl_s above it, or <= 0, is refused. Only used with --enable-joint-checkpoint.",
+        "Joint checkpoint: the longest TTL a pin may have; a /pin_request or jc_pin_on_finish ttl_s above it, or <= 0, is refused. Only used with --enable-kv-operations.",
     ] = 3600.0
     jc_pin_max_ratio: A[
         float,
-        "Joint checkpoint: /pin_request is refused when the distinct tree tokens held by pins (a prefix shared by several holds counted once) would exceed this fraction of the KV pool. <= 0 disables the cap. Only used with --enable-joint-checkpoint.",
+        "Joint checkpoint: /pin_request is refused when the distinct tree tokens held by pins (a prefix shared by several holds counted once) would exceed this fraction of the KV pool. <= 0 disables the cap. Only used with --enable-kv-operations.",
     ] = 0.5
     jc_pin_overflow: A[
         str,
@@ -124,7 +128,7 @@ class Memory(msgspec.Struct):
                 "resume_in_s hint, else its expiry), and only pins expected "
                 "later than the new hold, which otherwise gets a partial hold "
                 "or is refused; 'refuse' refuses the new pin. "
-                "Only used with --enable-joint-checkpoint."
+                "Only used with --enable-kv-operations."
             ),
             choices=["lru", "next-use", "refuse"],
         ),
@@ -139,18 +143,18 @@ class Memory(msgspec.Struct):
                 "itself, i.e. the tokens kept resident by pins alone. Under "
                 "'exclusive' the cap is also re-checked whenever the set of "
                 "in-flight requests changes, degrading pins until it fits. Only "
-                "used with --enable-joint-checkpoint."
+                "used with --enable-kv-operations."
             ),
             choices=["distinct", "exclusive"],
         ),
     ] = "distinct"
     jc_admit_first_max_tokens: A[
         int,
-        "Joint checkpoint: the successors of truncated requests get a prefill step of their own (no other waiting request and no chunked-prefill chunk in it) while their appended tokens total at most this many; a larger successor only goes to the head of the waiting queue. <= 0 disables the exclusive step. Only used with --enable-joint-checkpoint.",
+        "Joint checkpoint: the successors of truncated requests get a prefill step of their own (no other waiting request and no chunked-prefill chunk in it) while their appended tokens total at most this many; a larger successor only goes to the head of the waiting queue. <= 0 disables the exclusive step. Only used with --enable-kv-operations.",
     ] = 512
     jc_mamba_history_slots: A[
         int,
-        "Joint checkpoint on a hybrid linear-attention model: each running request keeps up to this many of its past recurrent states (one per --mamba-track-interval decode tokens, taken from the mamba pool) so a pin or truncate at an earlier position lands at most one interval before it; 0 keeps none. A slot that cannot be allocated is skipped, and the history gives slots back when the mamba pool runs short. Only used with --enable-joint-checkpoint.",
+        "Joint checkpoint on a hybrid linear-attention model: each running request keeps up to this many of its past recurrent states (one per --mamba-track-interval decode tokens, taken from the mamba pool) so a pin or truncate at an earlier position lands at most one interval before it; 0 keeps none. A slot that cannot be allocated is skipped, and the history gives slots back when the mamba pool runs short. Only used with --enable-kv-operations.",
     ] = 0
 
     # -------------------------------------------------------------------------

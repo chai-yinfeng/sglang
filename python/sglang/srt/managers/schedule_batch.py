@@ -1200,7 +1200,7 @@ class Req(ReqDllmMixin):
         self.deadline_priority: Optional[int] = None
         self.deadline_expire: bool = False
 
-        # Joint checkpoint (--enable-joint-checkpoint) P5 pause / resume.
+        # Joint checkpoint (--enable-kv-operations) P5 pause / resume.
         # Output tokens the consumer has read (/watermark), the reason the
         # request is (to be) paused: None / "manual" / "budget", and the
         # monotonic time it left the decode batch.

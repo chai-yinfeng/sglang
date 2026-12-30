@@ -581,56 +581,56 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>lru</code>, <code>lfu</code>, <code>slru</code>, <code>priority</code></td>
     </tr>
         <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-joint-checkpoint`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the joint-checkpoint control primitives on the radix cache: `/pin_request` and `/unpin_request` hold a running request's KV prefix in the tree independent of the request's lifetime, `/abort_request` accepts `discard=true` to release a request's KV without inserting it into the tree, and a `/generate` carrying `truncate={rid, pos}` cuts request `rid` at absolute position `pos`, keeping its KV prefix in the tree, and continues from there ahead of the waiting queue; a /generate carrying `jc_pin_on_finish={}` (or `{"ttl_s": s}`) takes that hold itself when the request finishes into the tree.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-kv-operations`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the engine-side KV operations on the radix cache, which a client that manages KV itself calls (formerly `--enable-joint-checkpoint`, still accepted; a joint checkpoint is kept by the client and does not need this switch): `/pin_request` and `/unpin_request` hold a running request's KV prefix in the tree independent of the request's lifetime, `/abort_request` accepts `discard=true` to release a request's KV without inserting it into the tree, and a `/generate` carrying `truncate={rid, pos}` cuts request `rid` at absolute position `pos`, keeping its KV prefix in the tree, and continues from there ahead of the waiting queue; a /generate carrying `jc_pin_on_finish={}` (or `{"ttl_s": s}`) takes that hold itself when the request finishes into the tree.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pause-timeout-s`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: a request paused by `/pause_request` or by its lookahead budget for longer than this many seconds is aborted (finish_reason abort, pause timeout). Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: a request paused by `/pause_request` or by its lookahead budget for longer than this many seconds is aborted (finish_reason abort, pause timeout). Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`300.0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pin-ttl-s`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: a `/pin_request` hold is released this many seconds after it was taken (or last renewed by pinning the same rid again), unless the request sets its own `ttl_s`. Must be in `(0, --jc-pin-max-ttl-s]`. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: a `/pin_request` hold is released this many seconds after it was taken (or last renewed by pinning the same rid again), unless the request sets its own `ttl_s`. Must be in `(0, --jc-pin-max-ttl-s]`. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`600.0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pin-max-ttl-s`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: the longest TTL a pin may have; a `/pin_request` or `jc_pin_on_finish` `ttl_s` above it, or `<= 0`, is refused. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: the longest TTL a pin may have; a `/pin_request` or `jc_pin_on_finish` `ttl_s` above it, or `<= 0`, is refused. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`3600.0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pin-max-ratio`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: `/pin_request` is refused when the distinct tree tokens held by pins (a prefix shared by several holds counted once) would exceed this fraction of the KV pool. `<= 0` disables the cap. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: `/pin_request` is refused when the distinct tree tokens held by pins (a prefix shared by several holds counted once) would exceed this fraction of the KV pool. `<= 0` disables the cap. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0.5`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pin-overflow`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: what a new pin does when `--jc-pin-max-ratio` would be exceeded. `lru` degrades other pins, least recently pinned or renewed first, until it fits (a degraded pin loses its lock; its KV stays in the tree, evictable), and refuses only if it cannot fit even then; `next-use` degrades the pins expected to be used latest first (a pin's `/pin_request` `resume_in_s` hint, else its expiry), and only pins expected later than the new hold, which otherwise gets a partial hold or is refused; `refuse` refuses the new pin. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: what a new pin does when `--jc-pin-max-ratio` would be exceeded. `lru` degrades other pins, least recently pinned or renewed first, until it fits (a degraded pin loses its lock; its KV stays in the tree, evictable), and refuses only if it cannot fit even then; `next-use` degrades the pins expected to be used latest first (a pin's `/pin_request` `resume_in_s` hint, else its expiry), and only pins expected later than the new hold, which otherwise gets a partial hold or is refused; `refuse` refuses the new pin. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`lru`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>lru</code>, <code>next-use</code>, <code>refuse</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pin-budget`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: what `--jc-pin-max-ratio` counts. `distinct`: the distinct tree tokens the holds keep; `exclusive`: only those of them no in-flight request (running, chunked or paused) holds itself, i.e. the tokens kept resident by pins alone. Under `exclusive` the cap is also re-checked whenever the set of in-flight requests changes, degrading pins until it fits. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: what `--jc-pin-max-ratio` counts. `distinct`: the distinct tree tokens the holds keep; `exclusive`: only those of them no in-flight request (running, chunked or paused) holds itself, i.e. the tokens kept resident by pins alone. Under `exclusive` the cap is also re-checked whenever the set of in-flight requests changes, degrading pins until it fits. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`distinct`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>distinct</code>, <code>exclusive</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-admit-first-max-tokens`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: the successors of truncated requests get a prefill step of their own (no other waiting request and no chunked-prefill chunk in it) while their appended tokens total at most this many; a larger successor only goes to the head of the waiting queue. `<= 0` disables the exclusive step. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: the successors of truncated requests get a prefill step of their own (no other waiting request and no chunked-prefill chunk in it) while their appended tokens total at most this many; a larger successor only goes to the head of the waiting queue. `<= 0` disables the exclusive step. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`512`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>int</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-mamba-history-slots`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint on a hybrid linear-attention model: each running request keeps up to this many of its past recurrent states (one per `--mamba-track-interval` decode tokens, taken from the mamba pool) so a pin or truncate at an earlier position lands at most one interval before it; `0` keeps none. A slot that cannot be allocated is skipped, and the history gives slots back when the mamba pool runs short. Only used with `--enable-joint-checkpoint`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint on a hybrid linear-attention model: each running request keeps up to this many of its past recurrent states (one per `--mamba-track-interval` decode tokens, taken from the mamba pool) so a pin or truncate at an earlier position lands at most one interval before it; `0` keeps none. A slot that cannot be allocated is skipped, and the history gives slots back when the mamba pool runs short. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>int</td>
     </tr>

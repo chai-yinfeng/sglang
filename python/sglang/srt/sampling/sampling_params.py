@@ -179,7 +179,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
     watermark: Optional[WatermarkRequestConfig] = None
-    # Joint checkpoint (--enable-joint-checkpoint): decode budget ahead of the
+    # Joint checkpoint (--enable-kv-operations): decode budget ahead of the
     # consumer's watermark (/watermark); None means no budget.
     lookahead: Optional[int] = None
 

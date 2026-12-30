@@ -6711,7 +6711,7 @@ class Scheduler(
         """
         old_rid, pos = recv_req.truncate.rid, recv_req.truncate.pos
         if not self.enable_joint_checkpoint:
-            return "truncate requires --enable-joint-checkpoint"
+            return "truncate requires --enable-kv-operations"
         if recv_req.session_params is not None:
             return "truncate cannot be combined with session_params"
         if (
@@ -7439,7 +7439,7 @@ class Scheduler(
         pin or pin-on-finish hold), renew that lease instead."""
         if not self.enable_joint_checkpoint:
             return PinReqOutput(
-                success=False, message="--enable-joint-checkpoint is not set"
+                success=False, message="--enable-kv-operations is not set"
             )
         rid = recv_req.rid
         ttl_s = recv_req.ttl_s if recv_req.ttl_s is not None else self.jc_pin_ttl_s
@@ -8180,12 +8180,12 @@ class Scheduler(
         its KV written to the tree. Returns an error message for a request
         that cannot be pinned (_jc_pin_on_finish_refusal, which
         handle_generate_request checks first, before a truncate cuts
-        anything). Without --enable-joint-checkpoint the request runs
+        anything). Without --enable-kv-operations the request runs
         unchanged and reports jc_pinned_len 0."""
         if not self.enable_joint_checkpoint:
             req.jc_pin_outcome = {
                 "jc_pinned_len": 0,
-                "jc_pin_message": "--enable-joint-checkpoint is not set",
+                "jc_pin_message": "--enable-kv-operations is not set",
             }
             return None
         if (refusal := self._jc_pin_on_finish_refusal(req, recv_req)) is not None:
@@ -8204,7 +8204,7 @@ class Scheduler(
         self, req: Req, recv_req: TokenizedGenerateReqInput
     ) -> Optional[str]:
         """Why ``req``'s jc_pin_on_finish cannot be armed, or None. No side
-        effects. None without --enable-joint-checkpoint (arming then only
+        effects. None without --enable-kv-operations (arming then only
         reports jc_pinned_len 0)."""
         if not self.enable_joint_checkpoint:
             return None
@@ -8603,7 +8603,7 @@ class Scheduler(
     def unpin_request(self, recv_req: UnpinReqInput):
         if not self.enable_joint_checkpoint:
             return UnpinReqOutput(
-                success=False, message="--enable-joint-checkpoint is not set"
+                success=False, message="--enable-kv-operations is not set"
             )
         if self.jc_hybrid:
             self._jc_cancel_mamba_capture(recv_req.rid)
@@ -9019,7 +9019,7 @@ class Scheduler(
     def _jc_control_req(self, rid: str):
         """(req, error) for the P5 control messages."""
         if not self.enable_joint_checkpoint:
-            return None, "--enable-joint-checkpoint is not set"
+            return None, "--enable-kv-operations is not set"
         if (algo := self._jc_pause_unsupported_spec()) is not None:
             return None, (
                 f"pause/resume is not supported with speculative algorithm "
@@ -9088,7 +9088,7 @@ class Scheduler(
         share, and only reaches nodes written by later checkpoint/insert."""
         if not self.enable_joint_checkpoint:
             return SetPriorityReqOutput(
-                success=False, message="--enable-joint-checkpoint is not set"
+                success=False, message="--enable-kv-operations is not set"
             )
         if not self.enable_priority_scheduling:
             return SetPriorityReqOutput(

@@ -1358,7 +1358,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
     mamba_pool_cls = MambaPool
     # Joint checkpoint snapshot rings, set by the scheduler under
-    # --enable-joint-checkpoint; None leaves decode tracking as it is.
+    # --enable-kv-operations; None leaves decode tracking as it is.
     jc_mamba_history: Optional[JcMambaHistory] = None
 
     def __init__(

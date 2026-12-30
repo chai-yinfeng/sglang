@@ -554,7 +554,7 @@ class TestJointCheckpointTruncate(_TruncateFixture):
         s = self.make_scheduler([old], enable=False)
         available = self.allocator.available_size()
         succ, err = self.truncate(s, "old", len(PROMPT) + 2)
-        self.rejected(s, old, err, "requires --enable-joint-checkpoint", available)
+        self.rejected(s, old, err, "requires --enable-kv-operations", available)
         self.assertFalse(succ.jc_admit_first)
 
     def test_rejected_prefix_mismatch(self):
@@ -1017,7 +1017,7 @@ class TestJointCheckpointPinOnFinish(_PinOnFinishFixture):
             old.jc_pin_outcome,
             {
                 "jc_pinned_len": 0,
-                "jc_pin_message": "--enable-joint-checkpoint is not set",
+                "jc_pin_message": "--enable-kv-operations is not set",
             },
         )
 

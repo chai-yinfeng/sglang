@@ -1743,7 +1743,7 @@ async def pin_request(obj: Annotated[PinReqInput, Body()], request: Request):
     """Joint checkpoint: hold a running request's KV prefix [0, up_to) in the
     radix tree until /unpin_request or its TTL (ttl_s, default --jc-pin-ttl-s)
     runs out; for a rid no longer running, renew its hold's TTL (needs
-    --enable-joint-checkpoint)."""
+    --enable-kv-operations)."""
     result = await _global_state.tokenizer_manager.pin_request(obj)
     status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
@@ -1765,7 +1765,7 @@ async def unpin_request(obj: Annotated[UnpinReqInput, Body()], request: Request)
 async def pause_request(obj: Annotated[PauseReqInput, Body()], request: Request):
     """Joint checkpoint: stop decoding this request at the next scheduling step
     but keep its KV and state; /resume_request continues it (needs
-    --enable-joint-checkpoint)."""
+    --enable-kv-operations)."""
     result = await _global_state.tokenizer_manager.pause_request(obj)
     status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
@@ -1796,7 +1796,7 @@ async def watermark_request(
 @auth_level(AuthLevel.ADMIN_OPTIONAL)
 async def set_priority(obj: Annotated[SetPriorityReqInput, Body()], request: Request):
     """Joint checkpoint: change the scheduling priority of a waiting or
-    in-flight request (needs --enable-joint-checkpoint and
+    in-flight request (needs --enable-kv-operations and
     --enable-priority-scheduling)."""
     result = await _global_state.tokenizer_manager.set_priority(obj)
     status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
