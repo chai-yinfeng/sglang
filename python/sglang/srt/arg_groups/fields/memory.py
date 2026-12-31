@@ -147,10 +147,16 @@ class Memory(msgspec.Struct):
                 "of them no in-flight request (running, chunked or paused) holds "
                 "itself, i.e. the tokens kept resident by pins alone. Under "
                 "'exclusive' the cap is also re-checked whenever the set of "
-                "in-flight requests changes, degrading pins until it fits. Only "
-                "used with --enable-kv-operations."
+                "in-flight requests changes, degrading pins until it fits. "
+                "'turnover' counts like 'exclusive' but ignores "
+                "--jc-pin-max-ratio: a pin is kept only while the pool can keep "
+                "it until its expected use (resume_in_s), judged nearest "
+                "expected use first against the tokens no in-flight request "
+                "holds less what the pool evicts in the meantime at its recent "
+                "rate; a pin beyond that loses its lock and stays in the tree "
+                "like any other KV. Only used with --enable-kv-operations."
             ),
-            choices=["distinct", "exclusive"],
+            choices=["distinct", "exclusive", "turnover"],
         ),
     ] = "distinct"
     jc_admit_first_max_tokens: A[

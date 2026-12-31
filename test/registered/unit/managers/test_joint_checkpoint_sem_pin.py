@@ -30,7 +30,9 @@ import test_joint_checkpoint_truncate as T  # noqa: E402
 from sglang.srt.managers.io_struct import PinReqInput, UnpinReqInput  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler_components.jc_pin_valve import (  # noqa: E402
+    TurnoverRate,
     aged_expected_use_at,
+    select_pins_beyond_turnover,
 )
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams  # noqa: E402
 from sglang.srt.mem_cache.radix_cache import RadixKey  # noqa: E402
@@ -331,6 +333,119 @@ class TestJointCheckpointExpectedUseValve(TestJointCheckpointNextUseValve):
         out = s.pin_request(PinReqInput(rid="c", resume_in_s=1.0))
         self.assertTrue(out.success, out.message)
         self.assertEqual(out.degraded, ["a"])
+
+
+class TestJointCheckpointTurnoverBudget(T._PinOnFinishFixture):
+    """--jc-pin-budget turnover: disjoint 16-token holds in a 256-token pool
+    that evicts 20 tokens/s (200 tokens between t = 1000 and t = 1010)."""
+
+    held_at = TestJointCheckpointNextUseValve.held_at
+
+    def make_scheduler(self, *args, **kw):
+        s = super().make_scheduler(*args, max_ratio=0.0, overflow="expected-use", **kw)
+        s.jc_pin_budget = "turnover"
+        s.jc_turnover = TurnoverRate(window_s=10.0, min_gap_s=0.05)
+        return s
+
+    def step(self, s, t):
+        self.now = t
+        s._jc_on_step(ScheduleBatch(reqs=[], batch_is_full=False))
+
+    def turning_over(self):
+        s = self.make_scheduler()
+        self.step(s, 1000.0)
+        self.cache.evicted_tokens_total = 200
+        return s
+
+    def test_turnover_rate(self):
+        rate = TurnoverRate(window_s=10.0, min_gap_s=0.05)
+        self.assertEqual(rate.rate(), 0.0)
+        rate.observe(now=0.0, evicted_total=0)
+        rate.observe(now=0.01, evicted_total=50)  # closer than min_gap_s
+        self.assertEqual(rate.rate(), 0.0)
+        rate.observe(now=5.0, evicted_total=100)
+        self.assertEqual(rate.rate(), 20.0)
+        rate.observe(now=12.0, evicted_total=100)
+        rate.observe(now=16.0, evicted_total=320)  # window starts at t = 5
+        self.assertEqual(rate.rate(), 20.0)
+
+    def test_select_pins_beyond_turnover(self):
+        wait = {"a": 1.0, "b": 5.0, "c": 9.0}
+
+        def dropped(order, idle_tokens):
+            return select_pins_beyond_turnover(
+                nearest_first=order,
+                wait_s=wait.get,
+                held_tokens=lambda excluded: 16 * len(set(order) - excluded),
+                idle_tokens=idle_tokens,
+                rate=10.0,
+            )
+
+        # a: 16 <= 100 - 10, b: 32 <= 100 - 50, c: 48 > 100 - 90.
+        self.assertEqual(dropped(["a", "b", "c"], 100), ["c"])
+        # b: 32 > 70 - 50; without it c: 32 > 70 - 90.
+        self.assertEqual(dropped(["a", "b", "c"], 70), ["b", "c"])
+        self.assertEqual(dropped(["a", "b", "c"], 200), [])
+
+    def test_a_pool_that_evicts_nothing_keeps_every_pin(self):
+        s = self.make_scheduler()
+        self.step(s, 1000.0)
+        self.held_at(s, "a", 0, 1010.0, resume_in_s=1.0)
+        self.held_at(s, "b", 1, 1010.0, resume_in_s=500.0)
+        self.step(s, 1010.1)
+        self.assertEqual(set(s.pin_table), {"a", "b"})
+        self.assertEqual(s.jc_pins_degraded_total, 0)
+
+    def test_a_pin_the_pool_cannot_keep_until_its_use_is_dropped(self):
+        s = self.turning_over()
+        self.held_at(s, "a", 0, 1010.0, resume_in_s=1.0)
+        self.held_at(s, "b", 1, 1010.0, resume_in_s=15.0)
+        # a: 16 <= 256 - 20 x 0.9; b: 32 > 256 - 20 x 14.9.
+        self.step(s, 1010.1)
+        self.assertEqual(set(s.pin_table), {"a"})
+        self.assertEqual(set(s.jc_degraded_pins), {"b"})
+        self.assertEqual(s.jc_pins_degraded_total, 1)
+        # Its KV stays in the tree, evictable.
+        dropped = s.jc_degraded_pins["b"]
+        self.assertEqual(self.cache.evictable_size(), dropped.pinned_len)
+
+    def test_a_renewal_is_judged_by_its_expected_wait(self):
+        s = self.turning_over()
+        self.held_at(s, "a", 0, 1010.0, resume_in_s=1.0)
+        self.held_at(s, "b", 1, 1010.0, resume_in_s=15.0)
+        self.step(s, 1010.1)
+        out = s.pin_request(PinReqInput(rid="b", resume_in_s=15.0))
+        self.assertFalse(out.success)
+        self.assertIn(
+            "limit 0 (the pool turns over before the hold's expected use)",
+            out.message,
+        )
+        out = s.pin_request(PinReqInput(rid="b", resume_in_s=2.0))
+        self.assertTrue(out.success, out.message)
+        self.assertTrue(out.repinned)
+        self.assertEqual(set(s.pin_table), {"a", "b"})
+
+    def test_tokens_a_running_request_holds_are_not_idle(self):
+        s = self.turning_over()
+        self.held_at(s, "a", 0, 1010.0, resume_in_s=8.0)
+        # 256 - 20 x 7.9 = 98 idle tokens left at a's use: kept.
+        self.step(s, 1010.1)
+        self.assertEqual(set(s.pin_table), {"a"})
+        # A running request takes 106 of them: 16 > 256 - 106 - 20 x 7.8.
+        big = self.start("big", disjoint(2, base=list(range(100))), OUTPUT)
+        s.running_batch.reqs = s.running_batch.reqs + [big]
+        self.assertEqual(s._jc_idle_tokens(), 256 - 106)
+        self.step(s, 1010.2)
+        self.assertEqual(set(s.pin_table), set())
+
+    def test_a_request_that_just_finished_counts_as_idle(self):
+        s = self.turning_over()
+        self.now = 1010.0
+        a = self.armed(s, "a", prompt=disjoint(0))
+        self.assertEqual(s._jc_idle_tokens(), 256 - 16)
+        self.finish(a)  # its own lock is still on the path while the hold is judged
+        self.assertEqual(a.jc_pin_outcome, {"jc_pinned_len": 16})
+        self.assertEqual(s._jc_idle_tokens(), 256)
 
 
 if __name__ == "__main__":

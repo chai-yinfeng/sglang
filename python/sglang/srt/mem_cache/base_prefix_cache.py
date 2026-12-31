@@ -406,6 +406,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     # Tokens back from the committed length a fused draft reads in the swa
     # sub-pool (CacheInitParams.draft_swa_window); 0 when it reads none.
     draft_swa_window: int = 0
+    # Tokens evicted from the device pool since start (update_eviction_metrics).
+    evicted_tokens_total: int = 0
 
     def init_metrics_collector(self):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -422,6 +424,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         self.metrics_collector = radix_cache_cls(labels=labels)
 
     def update_eviction_metrics(self, num_evicted: int, start_time: float):
+        self.evicted_tokens_total += max(num_evicted, 0)
         if self.metrics_collector is not None and num_evicted > 0:
             self.metrics_collector.observe_eviction_duration(
                 time.perf_counter() - start_time

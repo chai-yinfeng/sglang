@@ -283,7 +283,9 @@ from sglang.srt.managers.scheduler_components.invariant_checker import (
 )
 from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcChannels
 from sglang.srt.managers.scheduler_components.jc_pin_valve import (
+    TurnoverRate,
     aged_expected_use_at,
+    select_pins_beyond_turnover,
     select_pins_to_degrade,
 )
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
@@ -604,6 +606,14 @@ class Scheduler(
     # Schedulers built without __init__ on the distinct-token cap.
     jc_pin_budget: str = "distinct"
     _jc_inflight_seen: AbstractSet[str] = frozenset()
+    # --jc-pin-budget turnover: the pool's eviction rate and when the pins
+    # were last checked against it (_jc_enforce_turnover).
+    jc_turnover: Optional[TurnoverRate] = None
+    _jc_turnover_checked_at: float = 0.0
+    # Arbitrary: long enough to smooth bursts of evictions, short enough to
+    # follow a change of load.
+    JC_TURNOVER_WINDOW_S = 10.0
+    JC_TURNOVER_CHECK_S = 0.05
     jc_released_tokens_total: int = 0
     # Memory-pressure valve (_jc_relieve_memory_pressure): client pins
     # degraded and truncate holds dropped since start.
@@ -674,6 +684,10 @@ class Scheduler(
         # --jc-pin-budget exclusive: the in-flight requests the cap was last
         # checked against (_jc_enforce_pin_cap).
         self._jc_inflight_seen = frozenset()
+        self.jc_turnover = TurnoverRate(
+            window_s=self.JC_TURNOVER_WINDOW_S, min_gap_s=self.JC_TURNOVER_CHECK_S
+        )
+        self._jc_turnover_checked_at = 0.0
         # /unpin_request release: tokens freed from the tree since start.
         self.jc_released_tokens_total = 0
         # Pin pressure valve: rid -> pin whose lock was dropped to make room for
@@ -7002,11 +7016,14 @@ class Scheduler(
         truncate does not depend on it (admission reuses whatever prefix is
         still in the tree). Returns the length held."""
         prev = self.pin_table.get(successor_rid)
-        refusal = self._jc_pin_cap_refusal(rid=successor_rid, node=node)
+        # The turnover budget is for pins waiting for a later use; a truncate
+        # hold is released as soon as its successor is admitted.
+        limit = None if self.jc_pin_budget == "turnover" else self._jc_pin_limit()
+        refusal = self._jc_pin_cap_refusal(rid=successor_rid, node=node, limit=limit)
         fit = None
         if refusal is not None and self.jc_pin_overflow == "lru":
             fit = self._jc_page_floor(
-                self._jc_longest_fit(rid=successor_rid, node=node)
+                self._jc_longest_fit(rid=successor_rid, node=node, limit=limit)
             )
             if fit > 0:
                 refusal = None
@@ -7689,14 +7706,16 @@ class Scheduler(
         node: Any,
         extra_tokens: int = 0,
         free: Optional[AbstractSet[Any]] = None,
+        limit: Optional[int],
     ) -> Optional[str]:
-        """The --jc-pin-max-ratio refusal for a hold of ``rid`` on the path to
-        ``node`` (plus ``extra_tokens`` past it), or None. Judged on the
-        distinct tree tokens all pins would hold, after replacing the rid's
-        own earlier hold: a prefix shared by several holds counts once.
-        Under --jc-pin-budget exclusive the nodes in ``free`` (default: those
-        in-flight requests hold, _jc_free_nodes) do not count."""
-        if self.jc_pin_max_ratio <= 0:
+        """The pin cap's refusal for a hold of ``rid`` on the path to ``node``
+        (plus ``extra_tokens`` past it), or None. ``limit``: _jc_pin_limit for
+        this hold (None: no cap). Judged on the distinct tree tokens all pins
+        would hold, after replacing the rid's own earlier hold: a prefix
+        shared by several holds counts once. Under --jc-pin-budget exclusive
+        and turnover the nodes in ``free`` (default: those in-flight requests
+        hold, _jc_free_nodes) do not count."""
+        if limit is None:
             return None
         if free is None:
             free = self._jc_free_nodes()
@@ -7704,16 +7723,49 @@ class Scheduler(
             self._jc_pinned_tokens_total(exclude={rid}, extra_node=node, free=free)
             + extra_tokens
         )
-        limit = int(self.jc_pin_max_ratio * self.max_total_num_tokens)
         if projected <= limit:
             return None
         others = self._jc_pinned_tokens_total(exclude={rid}, free=free)
+        source = (
+            "the pool turns over before the hold's expected use"
+            if self.jc_pin_budget == "turnover"
+            else f"--jc-pin-max-ratio {self.jc_pin_max_ratio} x "
+            f"{self.max_total_num_tokens}"
+        )
         return (
             f"pin cap exceeded: {projected} distinct pinned tokens with this hold "
-            f"on {rid} ({others} without it) > limit {limit} "
-            f"(--jc-pin-max-ratio {self.jc_pin_max_ratio} x "
-            f"{self.max_total_num_tokens})"
+            f"on {rid} ({others} without it) > limit {limit} ({source})"
         )
+
+    def _jc_idle_tokens(self) -> int:
+        """Pool tokens no in-flight request holds: free, evictable, or locked
+        by something else (pins, a request that just finished, a host
+        write)."""
+        inflight = self.tree_cache.union_path_spans(
+            [req.last_node for req in self._jc_inflight_holders()]
+        )
+        return (
+            self.token_to_kv_pool_allocator.available_size()
+            + self.tree_cache.evictable_size()
+            + self.tree_cache.protected_size()
+            - sum(inflight.values())
+        )
+
+    def _jc_pin_limit(self, next_use: Optional[float] = None) -> Optional[int]:
+        """Most tree tokens the pins may keep beside a hold expected to be
+        used at ``next_use`` (time.monotonic(); None: at once); None: no cap.
+        --jc-pin-budget turnover: what the pool can keep until then, the
+        tokens no in-flight request holds less what the pool evicts in the
+        meantime at its recent rate. Otherwise --jc-pin-max-ratio of the
+        pool."""
+        if self.jc_pin_budget == "turnover":
+            wait_s = 0.0 if next_use is None else max(next_use - time.monotonic(), 0.0)
+            return max(
+                int(self._jc_idle_tokens() - self.jc_turnover.rate() * wait_s), 0
+            )
+        if self.jc_pin_max_ratio <= 0:
+            return None
+        return int(self.jc_pin_max_ratio * self.max_total_num_tokens)
 
     def _jc_make_room(
         self,
@@ -7749,12 +7801,12 @@ class Scheduler(
         degrades): it is refused, even where it would add no token."""
         self._jc_enforce_pin_cap()
         free = self._jc_free_nodes()
+        limit = self._jc_pin_limit(next_use)
         refusal = self._jc_pin_cap_refusal(
-            rid=rid, node=node, extra_tokens=extra_tokens, free=free
+            rid=rid, node=node, extra_tokens=extra_tokens, free=free, limit=limit
         )
         if refusal is None or self.jc_pin_overflow == "refuse":
             return refusal, [], None
-        limit = int(self.jc_pin_max_ratio * self.max_total_num_tokens)
         now = time.monotonic()
         candidates = self._jc_valve_order(
             [
@@ -7795,6 +7847,7 @@ class Scheduler(
                     extra_tokens=extra_tokens,
                     degraded=frozenset(candidates),
                     free=free,
+                    limit=limit,
                 )
             )
             if fit <= 0:
@@ -7816,6 +7869,7 @@ class Scheduler(
                     extra_tokens=extra_tokens,
                     degraded=degraded,
                     free=free,
+                    limit=limit,
                 )
                 return self._jc_page_floor(longest) >= fit
 
@@ -7832,13 +7886,14 @@ class Scheduler(
         extra_tokens: int = 0,
         degraded: AbstractSet[str] = frozenset(),
         free: Optional[AbstractSet[Any]] = None,
+        limit: int,
     ) -> int:
         """Longest prefix of a hold's path (root to ``node``, then
         ``extra_tokens`` tokens not in the tree yet) whose distinct tokens fit
-        under --jc-pin-max-ratio beside the other holds, without ``rid``'s own
-        and those in ``degraded``. Nodes the other holds already keep cost
-        nothing, nor (--jc-pin-budget exclusive) nodes in ``free``."""
-        limit = int(self.jc_pin_max_ratio * self.max_total_num_tokens)
+        under ``limit`` (_jc_pin_limit) beside the other holds, without
+        ``rid``'s own and those in ``degraded``. Nodes the other holds already
+        keep cost nothing, nor (--jc-pin-budget exclusive, turnover) nodes in
+        ``free``."""
         if free is None:
             free = self._jc_free_nodes()
         other_nodes = [
@@ -7907,8 +7962,9 @@ class Scheduler(
             f"partial hold: {pinned_len} of {want} tokens fit under --jc-pin-max-ratio"
         )
 
-    def _jc_degrade_pin(self, rid: str) -> None:
-        """Drop a pin's lock to make room for a newer one. Its KV stays in the
+    def _jc_degrade_pin(self, rid: str, *, why: str = "under pin pressure") -> None:
+        """Drop a pin's lock to make room for a newer one, or because the
+        pool cannot keep it until its expected use. Its KV stays in the
         tree, evictable like any unlocked node at the priority and recency it
         carries (under --radix-eviction-policy priority, behind lower-priority
         nodes, as B1 protects them)."""
@@ -7921,7 +7977,7 @@ class Scheduler(
         logger.info(
             f"joint-checkpoint: degraded pin rid={rid} len={pin.pinned_len} "
             f"last touched {now - pin.pinned_at:.1f}s ago "
-            f"({self._jc_hint_text(pin, now)}), under pin pressure"
+            f"({self._jc_hint_text(pin, now)}), {why}"
         )
 
     def _jc_relieve_memory_pressure(
@@ -8750,7 +8806,7 @@ class Scheduler(
         """--jc-pin-budget exclusive: the tree nodes on the paths in-flight
         requests lock themselves, which the pin cap does not count (they stay
         resident without the pins). Empty under --jc-pin-budget distinct."""
-        if self.jc_pin_budget != "exclusive":
+        if self.jc_pin_budget not in ("exclusive", "turnover"):
             return frozenset()
         if holders is None:
             holders = self._jc_inflight_holders()
@@ -8779,7 +8835,11 @@ class Scheduler(
         new hold is judged (_jc_make_room): when the set of
         in-flight requests changed (one finished, so the pins on its path now
         keep that path alone), degrade pins in valve order until the cap
-        holds again. Truncate holds are never degraded."""
+        holds again. Truncate holds are never degraded. --jc-pin-budget
+        turnover has its own check (_jc_enforce_turnover)."""
+        if self.jc_pin_budget == "turnover":
+            self._jc_enforce_turnover()
+            return
         if (
             self.jc_pin_budget != "exclusive"
             or self.jc_pin_max_ratio <= 0
@@ -8813,6 +8873,49 @@ class Scheduler(
             f"changed: {held} exclusive pinned tokens > limit {limit}; "
             f"degraded={victims}"
         )
+
+    def _jc_enforce_turnover(self) -> None:
+        """--jc-pin-budget turnover, at most every JC_TURNOVER_CHECK_S: degrade
+        the pins the pool cannot keep until their expected use at its recent
+        eviction rate (select_pins_beyond_turnover). Their KV stays in the
+        tree in least-recently-used order, so they cost no request a wait
+        and no valve run. Truncate holds are never degraded."""
+        now = time.monotonic()
+        self.jc_turnover.observe(
+            now=now, evicted_total=self.tree_cache.evicted_tokens_total
+        )
+        if (
+            not self.pin_table
+            or now - self._jc_turnover_checked_at < self.JC_TURNOVER_CHECK_S
+        ):
+            return
+        self._jc_turnover_checked_at = now
+        rate = self.jc_turnover.rate()
+        if rate <= 0:
+            return
+        free = self._jc_free_nodes()
+        use_at = {
+            rid: self._jc_pin_use_at(pin, now)
+            for rid, pin in self.pin_table.items()
+            if pin.successor_of is None
+        }
+        dropped = select_pins_beyond_turnover(
+            nearest_first=sorted(use_at, key=use_at.get),
+            wait_s=lambda rid: max(use_at[rid] - now, 0.0),
+            held_tokens=lambda excluded: self._jc_pinned_tokens_total(
+                exclude=excluded, free=free
+            ),
+            idle_tokens=self._jc_idle_tokens(),
+            rate=rate,
+        )
+        for rid in dropped:
+            self._jc_degrade_pin(
+                rid,
+                why=(
+                    "the pool turns over before its expected use "
+                    f"({rate:.0f} tokens/s)"
+                ),
+            )
 
     def _jc_pinned_tokens_sum(self) -> int:
         """Sum of pinned_len over the holds (a shared prefix once per hold)."""

@@ -618,9 +618,9 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-pin-budget`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: what `--jc-pin-max-ratio` counts. `distinct`: the distinct tree tokens the holds keep; `exclusive`: only those of them no in-flight request (running, chunked or paused) holds itself, i.e. the tokens kept resident by pins alone. Under `exclusive` the cap is also re-checked whenever the set of in-flight requests changes, degrading pins until it fits. Only used with `--enable-kv-operations`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Joint checkpoint: what `--jc-pin-max-ratio` counts. `distinct`: the distinct tree tokens the holds keep; `exclusive`: only those of them no in-flight request (running, chunked or paused) holds itself, i.e. the tokens kept resident by pins alone. Under `exclusive` the cap is also re-checked whenever the set of in-flight requests changes, degrading pins until it fits. `turnover` counts like `exclusive` but ignores `--jc-pin-max-ratio`: a pin is kept only while the pool can keep it until its expected use (`resume_in_s`), judged nearest expected use first against the tokens no in-flight request holds less what the pool evicts in the meantime at its recent rate; a pin beyond that loses its lock and stays in the tree like any other KV. Only used with `--enable-kv-operations`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`distinct`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>distinct</code>, <code>exclusive</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>distinct</code>, <code>exclusive</code>, <code>turnover</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--jc-admit-first-max-tokens`</td>
