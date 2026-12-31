@@ -13,6 +13,9 @@ UnifiedRadixCache, real pools and real Req objects):
 - Next-use valve (TestJointCheckpointNextUseValve): --jc-pin-overflow next-use
   degrades the pins expected to be used latest first (resume_in_s hint, else
   the expiry), and only pins expected later than the new hold.
+- Expected-use valve (TestJointCheckpointExpectedUseValve): --jc-pin-overflow
+  expected-use expects a hold without a hint at once and ages a hold whose
+  expected use has passed.
 """
 
 import os
@@ -26,6 +29,9 @@ import test_joint_checkpoint_truncate as T  # noqa: E402
 
 from sglang.srt.managers.io_struct import PinReqInput, UnpinReqInput  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.managers.scheduler_components.jc_pin_valve import (  # noqa: E402
+    aged_expected_use_at,
+)
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams  # noqa: E402
 from sglang.srt.mem_cache.radix_cache import RadixKey  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
@@ -265,6 +271,66 @@ class TestJointCheckpointNextUseValve(T._PinOnFinishFixture):
         out = s.pin_request(PinReqInput(rid="x", resume_in_s=-1.0))
         self.assertFalse(out.success)
         self.assertIn("resume_in_s", out.message)
+
+
+class TestJointCheckpointExpectedUseValve(TestJointCheckpointNextUseValve):
+    """The same holds under --jc-pin-overflow expected-use."""
+
+    def make_scheduler(self, *args, overflow="expected-use", **kw):
+        return super().make_scheduler(*args, overflow="expected-use", **kw)
+
+    def test_aged_expected_use_at(self):
+        at = aged_expected_use_at
+        self.assertEqual(at(now=10.0, pinned_at=4.0, expected_use_at=15.0), 15.0)
+        self.assertEqual(at(now=10.0, pinned_at=4.0, expected_use_at=7.0), 13.0)
+        self.assertEqual(at(now=10.0, pinned_at=10.0, expected_use_at=None), 10.0)
+        self.assertEqual(at(now=10.0, pinned_at=4.0, expected_use_at=None), 16.0)
+
+    def test_no_room_and_no_later_pin_is_refused(self):
+        s = self.make_scheduler(max_ratio=0.125)  # limit 32
+        self.held_at(s, "a", 0, 1000.0, resume_in_s=10.0)
+        self.held_at(s, "b", 1, 1001.0, resume_in_s=30.0)
+        self.now = 1002.0
+        c = self.armed(s, "c", prompt=disjoint(2))
+        self.finish(c)  # no hint: expected at once, so both others give way
+        self.assertEqual(c.jc_pin_outcome["jc_pin_degraded"], ["b"])
+        self.assertEqual(set(s.pin_table), {"a", "c"})
+
+    def test_without_hints_the_expiry_orders_the_pins(self):
+        s = self.make_scheduler(max_ratio=0.16)
+        self.now = 1000.0
+        a = self.armed(s, "a", prompt=disjoint(0), ttl_s=60.0)
+        self.finish(a)
+        self.now = 1001.0
+        b = self.armed(s, "b", prompt=disjoint(1), ttl_s=500.0)
+        self.finish(b)
+        self.now = 1002.0
+        c = self.armed(s, "c", prompt=disjoint(2), ttl_s=100.0)
+        self.finish(c)
+        # Least recently touched first, whatever the expiries.
+        self.assertEqual(c.jc_pin_outcome["jc_pin_degraded"], ["a"])
+
+    def test_a_hold_just_taken_outlasts_a_hinted_one(self):
+        s = self.make_scheduler(max_ratio=0.16)
+        self.held_at(s, "a", 0, 1000.0, resume_in_s=5.0)  # used at 1005
+        self.now = 1001.0
+        b = self.armed(s, "b", prompt=disjoint(1))
+        self.finish(b)  # no hint: used at 1001
+        self.now = 1001.5
+        c = self.armed(s, "c", prompt=disjoint(2))
+        self.finish(c)
+        self.assertEqual(c.jc_pin_outcome["jc_pin_degraded"], ["a"])
+        self.assertEqual(set(s.pin_table), {"b", "c"})
+
+    def test_an_overdue_hint_ages(self):
+        s = self.make_scheduler(max_ratio=0.16)
+        self.held_at(s, "a", 0, 1000.0, resume_in_s=1.0)  # due 1001
+        self.held_at(s, "b", 1, 1001.0, resume_in_s=8.0)  # due 1009
+        self.now = 1012.0  # a overdue by 11 s (1023), b by 3 s (1015)
+        self.running(s, "c", 2)
+        out = s.pin_request(PinReqInput(rid="c", resume_in_s=1.0))
+        self.assertTrue(out.success, out.message)
+        self.assertEqual(out.degraded, ["a"])
 
 
 if __name__ == "__main__":

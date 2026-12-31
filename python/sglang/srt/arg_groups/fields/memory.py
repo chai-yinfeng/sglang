@@ -127,10 +127,15 @@ class Memory(msgspec.Struct):
                 "expected to be used latest first (a pin's /pin_request "
                 "resume_in_s hint, else its expiry), and only pins expected "
                 "later than the new hold, which otherwise gets a partial hold "
-                "or is refused; 'refuse' refuses the new pin. "
+                "or is refused; 'expected-use' is next-use with two changes: "
+                "a pin without a resume_in_s hint is expected at once (from "
+                "when it was taken or renewed) instead of at its expiry, and "
+                "a pin whose expected use has passed counts as far ahead as "
+                "it is overdue; 'refuse' refuses the new pin. The same order "
+                "decides which pins give way when a request needs their KV. "
                 "Only used with --enable-kv-operations."
             ),
-            choices=["lru", "next-use", "refuse"],
+            choices=["lru", "next-use", "expected-use", "refuse"],
         ),
     ] = "lru"
     jc_pin_budget: A[

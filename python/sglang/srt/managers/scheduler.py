@@ -283,6 +283,7 @@ from sglang.srt.managers.scheduler_components.invariant_checker import (
 )
 from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcChannels
 from sglang.srt.managers.scheduler_components.jc_pin_valve import (
+    aged_expected_use_at,
     select_pins_to_degrade,
 )
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
@@ -502,8 +503,8 @@ class JcPin:
     # running or waiting requests needed the KV), not by the pin cap.
     degraded_by_memory: bool = False
     # time.monotonic() when the client expects to use the held KV again
-    # (/pin_request resume_in_s); None: expires_at stands in for it
-    # (--jc-pin-overflow next-use).
+    # (/pin_request resume_in_s); None: expires_at stands in for it under
+    # --jc-pin-overflow next-use, pinned_at under expected-use.
     expected_use_at: Optional[float] = None
 
     def next_use(self) -> float:
@@ -7751,9 +7752,10 @@ class Scheduler(
         refusal = self._jc_pin_cap_refusal(
             rid=rid, node=node, extra_tokens=extra_tokens, free=free
         )
-        if refusal is None or self.jc_pin_overflow not in ("lru", "next-use"):
+        if refusal is None or self.jc_pin_overflow == "refuse":
             return refusal, [], None
         limit = int(self.jc_pin_max_ratio * self.max_total_num_tokens)
+        now = time.monotonic()
         candidates = self._jc_valve_order(
             [
                 other
@@ -7761,9 +7763,9 @@ class Scheduler(
                 if other != rid
                 and pin.successor_of is None
                 and (
-                    self.jc_pin_overflow != "next-use"
+                    self.jc_pin_overflow == "lru"
                     or next_use is None
-                    or pin.next_use() > next_use
+                    or self._jc_pin_use_at(pin, now) > next_use
                 )
             ]
         )
@@ -7797,9 +7799,9 @@ class Scheduler(
             )
             if fit <= 0:
                 which = (
-                    "every pin expected to be used later"
-                    if self.jc_pin_overflow == "next-use"
-                    else "every other pin"
+                    "every other pin"
+                    if self.jc_pin_overflow == "lru"
+                    else "every pin expected to be used later"
                 )
                 return (
                     f"{refusal}; degrading {which} would not make room",
@@ -7861,11 +7863,27 @@ class Scheduler(
             fit = end
         return fit + min(extra_tokens, max(room, 0))
 
+    def _jc_next_use(self, ttl_s: float, resume_in_s: Optional[float]) -> float:
+        """When a hold about to be taken is expected to be used again
+        (time.monotonic()): in resume_in_s seconds; without the hint at its
+        expiry, or at once under --jc-pin-overflow expected-use."""
+        if resume_in_s is None:
+            resume_in_s = 0.0 if self.jc_pin_overflow == "expected-use" else ttl_s
+        return time.monotonic() + resume_in_s
+
     @staticmethod
-    def _jc_next_use(ttl_s: float, resume_in_s: Optional[float]) -> float:
-        """When a hold about to be taken is expected to be used again: in
-        resume_in_s seconds, else at its expiry (time.monotonic())."""
-        return time.monotonic() + (ttl_s if resume_in_s is None else resume_in_s)
+    def _jc_hint_text(pin: JcPin, now: float) -> str:
+        if pin.expected_use_at is None:
+            return "no use hint"
+        return f"expected use in {pin.expected_use_at - now:+.1f}s"
+
+    def _jc_pin_use_at(self, pin: JcPin, now: float) -> float:
+        """When ``pin`` counts as used next in the valve order."""
+        if self.jc_pin_overflow == "expected-use":
+            return aged_expected_use_at(
+                now=now, pinned_at=pin.pinned_at, expected_use_at=pin.expected_use_at
+            )
+        return pin.next_use()
 
     def _jc_page_floor(self, n: int) -> int:
         return n // self.page_size * self.page_size
@@ -7902,7 +7920,8 @@ class Scheduler(
         self.jc_pins_degraded_total += 1
         logger.info(
             f"joint-checkpoint: degraded pin rid={rid} len={pin.pinned_len} "
-            f"last touched {now - pin.pinned_at:.1f}s ago, under pin pressure"
+            f"last touched {now - pin.pinned_at:.1f}s ago "
+            f"({self._jc_hint_text(pin, now)}), under pin pressure"
         )
 
     def _jc_relieve_memory_pressure(
@@ -8008,7 +8027,8 @@ class Scheduler(
             self.jc_pins_mem_degraded_total += 1
             logger.info(
                 f"joint-checkpoint: degraded pin rid={rid} len={pin.pinned_len} "
-                f"last touched {now - pin.pinned_at:.1f}s ago, under memory "
+                f"last touched {now - pin.pinned_at:.1f}s ago "
+                f"({self._jc_hint_text(pin, now)}), under memory "
                 f"pressure ({why})"
             )
         if not ok:
@@ -8740,13 +8760,19 @@ class Scheduler(
 
     def _jc_valve_order(self, rids: Sequence[str]) -> List[str]:
         """Degradation order of the pressure valve: --jc-pin-overflow
-        next-use, the pin expected to be used latest first; otherwise the
-        least recently pinned or renewed first."""
-        if self.jc_pin_overflow == "next-use":
-            key = lambda r: (-self.pin_table[r].next_use(), self.pin_table[r].pinned_at)
-        else:
-            key = lambda r: self.pin_table[r].pinned_at
-        return sorted(rids, key=key)
+        next-use and expected-use, the pin expected to be used latest first
+        (_jc_pin_use_at); otherwise the least recently pinned or renewed
+        first."""
+        if self.jc_pin_overflow == "lru":
+            return sorted(rids, key=lambda r: self.pin_table[r].pinned_at)
+        now = time.monotonic()
+        return sorted(
+            rids,
+            key=lambda r: (
+                -self._jc_pin_use_at(self.pin_table[r], now),
+                self.pin_table[r].pinned_at,
+            ),
+        )
 
     def _jc_enforce_pin_cap(self) -> None:
         """--jc-pin-budget exclusive, once per scheduling step and before every
