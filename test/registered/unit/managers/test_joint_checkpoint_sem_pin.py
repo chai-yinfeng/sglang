@@ -34,7 +34,10 @@ from sglang.srt.managers.scheduler_components.jc_pin_valve import (  # noqa: E40
     aged_expected_use_at,
     select_pins_beyond_turnover,
 )
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams  # noqa: E402
+from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
+    EvictParams,
+    MatchPrefixParams,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
@@ -424,6 +427,65 @@ class TestJointCheckpointTurnoverBudget(T._PinOnFinishFixture):
         self.assertTrue(out.success, out.message)
         self.assertTrue(out.repinned)
         self.assertEqual(set(s.pin_table), {"a", "b"})
+
+    def released(self):
+        """a kept, b released by the check at t = 1010.1 (expected at 1025)."""
+        s = self.turning_over()
+        self.held_at(s, "a", 0, 1010.0, resume_in_s=1.0)
+        self.held_at(s, "b", 1, 1010.0, resume_in_s=15.0)
+        self.step(s, 1010.1)
+        self.assertEqual(set(s.jc_degraded_pins), {"b"})
+        return s
+
+    def test_a_released_pin_is_locked_again_once_the_pool_can_keep_it(self):
+        s = self.released()
+        b = s.jc_degraded_pins["b"]
+        expires_at, expected_use_at = b.expires_at, b.expected_use_at
+        # Still too far: 16 > 256 - 20 x 12.9.
+        self.cache.evicted_tokens_total = 240
+        self.step(s, 1012.1)
+        self.assertEqual(set(s.jc_degraded_pins), {"b"})
+        # b, 3 s before its use: 16 <= 256 - 20 x 3; a, 11 s overdue, counts
+        # 11 s ahead: 32 <= 256 - 20 x 11.
+        self.cache.evicted_tokens_total = 440
+        self.step(s, 1022.0)
+        self.assertEqual(set(s.pin_table), {"a", "b"})
+        self.assertEqual(s.jc_degraded_pins, {})
+        self.assertEqual(s.jc_pins_relocked_total, 1)
+        self.assertEqual(self.cache.evictable_size(), 0)
+        again = s.pin_table["b"]
+        self.assertEqual(
+            (again.expires_at, again.expected_use_at), (expires_at, expected_use_at)
+        )
+        self.assertFalse(again.released_by_turnover)
+        self.assertIsNone(again.degraded_at)
+
+    def test_a_released_pin_eviction_has_reached_is_not_locked_again(self):
+        s = self.released()
+        self.cache.evict(EvictParams(num_tokens=16))  # b's path
+        self.cache.evicted_tokens_total = 440
+        self.step(s, 1022.0)
+        self.assertEqual(set(s.pin_table), {"a"})
+        self.assertEqual(s.jc_pins_relocked_total, 0)
+        # Not judged again.
+        self.assertFalse(s.jc_degraded_pins["b"].released_by_turnover)
+
+    def test_a_pin_that_gave_way_to_a_request_is_not_locked_again(self):
+        s = self.turning_over()
+        self.held_at(s, "a", 0, 1010.0, resume_in_s=1.0)
+        self.step(s, 1010.1)
+        s._jc_degrade_pin("a", why="memory pressure")
+        self.cache.evicted_tokens_total = 210
+        self.step(s, 1010.6)
+        self.assertEqual(set(s.pin_table), set())
+        self.assertEqual(set(s.jc_degraded_pins), {"a"})
+
+    def test_a_released_pin_past_its_ttl_is_not_locked_again(self):
+        s = self.released()
+        s.jc_degraded_pins["b"].expires_at = 1020.0
+        self.cache.evicted_tokens_total = 440
+        self.step(s, 1022.0)
+        self.assertEqual(set(s.pin_table), {"a"})
 
     def test_tokens_a_running_request_holds_are_not_idle(self):
         s = self.turning_over()

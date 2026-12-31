@@ -218,6 +218,7 @@ class _TruncateFixture(CustomTestCase):
         s.jc_expired_pins = {}
         s.jc_pins_degraded_total = 0
         s.jc_pins_repinned_total = 0
+        s.jc_pins_relocked_total = 0
         s.max_total_num_tokens = self.pool_size
         s.paused_reqs = {}
         s.jc_pause_timeout_s = 1e9

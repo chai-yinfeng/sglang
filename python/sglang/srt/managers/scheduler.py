@@ -504,6 +504,10 @@ class JcPin:
     # Degraded by the memory-pressure valve (_jc_relieve_memory_pressure:
     # running or waiting requests needed the KV), not by the pin cap.
     degraded_by_memory: bool = False
+    # Degraded by the turnover check (_jc_enforce_turnover: the pool could
+    # not keep it until its expected use) and still judged by it: locked
+    # again once the pool can keep it, while its path is all on the device.
+    released_by_turnover: bool = False
     # time.monotonic() when the client expects to use the held KV again
     # (/pin_request resume_in_s); None: expires_at stands in for it under
     # --jc-pin-overflow next-use, pinned_at under expected-use.
@@ -698,6 +702,9 @@ class Scheduler(
         self.jc_expired_pins: Dict[str, JcPin] = {}
         self.jc_pins_degraded_total = 0
         self.jc_pins_repinned_total = 0
+        # --jc-pin-budget turnover: released pins locked again
+        # (_jc_relock_released).
+        self.jc_pins_relocked_total = 0
         # Memory-pressure valve: pins degraded and truncate holds dropped
         # because requests needed the KV (_jc_relieve_memory_pressure).
         self.jc_pins_mem_degraded_total = 0
@@ -8875,17 +8882,25 @@ class Scheduler(
         )
 
     def _jc_enforce_turnover(self) -> None:
-        """--jc-pin-budget turnover, at most every JC_TURNOVER_CHECK_S: degrade
-        the pins the pool cannot keep until their expected use at its recent
-        eviction rate (select_pins_beyond_turnover). Their KV stays in the
-        tree in least-recently-used order, so they cost no request a wait
-        and no valve run. Truncate holds are never degraded."""
+        """--jc-pin-budget turnover, at most every JC_TURNOVER_CHECK_S: judge
+        the pins, and those this check released earlier, against the pool's
+        recent eviction rate (select_pins_beyond_turnover). A pin the pool
+        cannot keep until its expected use is degraded: its KV stays in the
+        tree in least-recently-used order, so it costs no request a wait
+        and no valve run. A released pin the pool can keep now (its use has
+        come nearer, or the pool turns over more slowly) is locked again
+        (_jc_relock_released). Truncate holds are never degraded."""
         now = time.monotonic()
         self.jc_turnover.observe(
             now=now, evicted_total=self.tree_cache.evicted_tokens_total
         )
+        released = {
+            rid: pin
+            for rid, pin in self.jc_degraded_pins.items()
+            if pin.released_by_turnover and now < pin.expires_at
+        }
         if (
-            not self.pin_table
+            not (self.pin_table or released)
             or now - self._jc_turnover_checked_at < self.JC_TURNOVER_CHECK_S
         ):
             return
@@ -8899,16 +8914,25 @@ class Scheduler(
             for rid, pin in self.pin_table.items()
             if pin.successor_of is None
         }
+        use_at.update(
+            {rid: self._jc_pin_use_at(pin, now) for rid, pin in released.items()}
+        )
+        # A released pin counts with its whole length, as if locked again.
         dropped = select_pins_beyond_turnover(
             nearest_first=sorted(use_at, key=use_at.get),
             wait_s=lambda rid: max(use_at[rid] - now, 0.0),
             held_tokens=lambda excluded: self._jc_pinned_tokens_total(
                 exclude=excluded, free=free
+            )
+            + sum(
+                pin.pinned_len for rid, pin in released.items() if rid not in excluded
             ),
             idle_tokens=self._jc_idle_tokens(),
             rate=rate,
         )
         for rid in dropped:
+            if rid in released:
+                continue
             self._jc_degrade_pin(
                 rid,
                 why=(
@@ -8916,6 +8940,39 @@ class Scheduler(
                     f"({rate:.0f} tokens/s)"
                 ),
             )
+            self.jc_degraded_pins[rid].released_by_turnover = True
+        kept = set(released) - set(dropped)
+        for rid in sorted(kept, key=use_at.get):
+            self._jc_relock_released(rid, rate=rate)
+
+    def _jc_relock_released(self, rid: str, *, rate: float) -> None:
+        """Lock again a pin the turnover check released, now that the pool can
+        keep it until its expected use: only while its recorded path is still
+        all on the device (matched again: the node it held may have been
+        split). One that eviction has reached is not judged again; a renewal
+        can still re-pin what is left of it (_jc_repin_degraded). The pin
+        keeps its TTL and its expected use."""
+        pin = self.jc_degraded_pins[rid]
+        pin.released_by_turnover = False
+        if pin.key is None:
+            return
+        length, node = self._jc_prefix_node(pin.key, pin.pinned_len)
+        if length < pin.pinned_len:
+            return
+        lock = self.tree_cache.lock(node)
+        if lock is None:
+            return
+        del self.jc_degraded_pins[rid]
+        pin.lock = lock
+        pin.degraded_at = None
+        self.pin_table[rid] = pin
+        self.jc_pins_relocked_total += 1
+        now = time.monotonic()
+        logger.info(
+            f"joint-checkpoint: locked again pin rid={rid} len={pin.pinned_len} "
+            f"({self._jc_hint_text(pin, now)}), the pool can keep it until its "
+            f"expected use ({rate:.0f} tokens/s)"
+        )
 
     def _jc_pinned_tokens_sum(self) -> int:
         """Sum of pinned_len over the holds (a shared prefix once per hold)."""
